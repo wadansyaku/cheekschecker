@@ -17,58 +17,58 @@
       }
     },
     "day_count": 30,
-    "generated_at": "2026-11-01T18:22:55.970035+09:00",
+    "generated_at": "2026-12-02T04:31:18.242065+09:00",
     "mask_level": 1,
     "mode": "public-safe",
-    "period_end": "2026-11-01",
-    "period_start": "2026-10-03",
+    "period_end": "2026-12-01",
+    "period_start": "2026-11-02",
     "stats": {
       "female": {
         "average": "5-6",
         "max": "9+",
-        "median": "5-6"
+        "median": "3-4"
       },
       "ratio": {
         "average": "<40%",
-        "max": "50±",
+        "max": "40±",
         "median": "<40%"
       },
       "single": {
-        "average": "3-4",
+        "average": "2",
         "max": "9+",
         "median": "2"
       },
       "total": {
         "average": "10-19",
-        "max": "50+",
+        "max": "30-49",
         "median": "10-19"
       }
     },
     "status": "ok",
     "top_days": [
       {
+        "female": "7-8",
+        "label": "12/01(火)",
+        "ratio": "40±",
+        "single": "3-4",
+        "source": "raw",
+        "total": "10-19"
+      },
+      {
         "female": "9+",
-        "label": "10/04(日)",
-        "ratio": "50±",
-        "single": "7-8",
+        "label": "11/21(土)",
+        "ratio": "40±",
+        "single": "9+",
         "source": "masked",
         "total": "30-49"
       },
       {
-        "female": "1",
-        "label": "10/19(月)",
-        "ratio": "50±",
-        "single": "1",
-        "source": "masked",
-        "total": "<10"
-      },
-      {
         "female": "9+",
-        "label": "10/31(土)",
+        "label": "11/04(水)",
         "ratio": "40±",
-        "single": "9+",
+        "single": "5-6",
         "source": "masked",
-        "total": "50+"
+        "total": "20-29"
       }
     ],
     "trend": {
@@ -78,19 +78,19 @@
     },
     "weekday_profile": {
       "土": {
-        "female": "9+",
-        "ratio": "<40%",
-        "single": "5-6",
-        "total": "30-49"
-      },
-      "日": {
         "female": "7-8",
         "ratio": "<40%",
-        "single": "5-6",
+        "single": "3-4",
         "total": "20-29"
       },
+      "日": {
+        "female": "5-6",
+        "ratio": "<40%",
+        "single": "2",
+        "total": "10-19"
+      },
       "月": {
-        "female": "1",
+        "female": "0",
         "ratio": "<40%",
         "single": "0",
         "total": "<10"
@@ -102,22 +102,22 @@
         "total": "10-19"
       },
       "水": {
-        "female": "3-4",
-        "ratio": "<40%",
-        "single": "1",
-        "total": "<10"
-      },
-      "火": {
         "female": "5-6",
         "ratio": "<40%",
-        "single": "2",
-        "total": "10-19"
+        "single": "3-4",
+        "total": "20-29"
       },
-      "金": {
+      "火": {
         "female": "3-4",
         "ratio": "<40%",
         "single": "2",
         "total": "<10"
+      },
+      "金": {
+        "female": "7-8",
+        "ratio": "<40%",
+        "single": "3-4",
+        "total": "10-19"
       }
     }
   },
