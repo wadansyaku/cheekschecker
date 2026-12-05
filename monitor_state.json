@@ -1142,17 +1142,17 @@
     }
   },
   "etag": null,
-  "generated_at": "2026-12-05T12:08:52.753311+09:00",
+  "generated_at": "2026-12-05T21:01:39.664025+09:00",
   "last_checked_at": "2026-12-03T09:33:29.757898+09:00",
   "last_external_tick": "2026-10-15T15:54:13.347000+09:00",
   "last_fetched_at": "2026-12-03T09:33:29.757898+09:00",
   "last_modified": null,
   "warning_throttle": {
     "monitor_fetch_failure": {
-      "consecutive_runs": 4,
+      "consecutive_runs": 5,
       "last_category": "fetch_unavailable",
-      "last_seen_at": "2026-12-05T12:08:50.332041+09:00",
-      "last_warned_at": "2026-12-05T12:08:50.332041+09:00",
+      "last_seen_at": "2026-12-05T21:01:37.486169+09:00",
+      "last_warned_at": "2026-12-05T21:01:37.486169+09:00",
       "suppressed_runs": 0
     },
     "monthly_fetch_failure": {
