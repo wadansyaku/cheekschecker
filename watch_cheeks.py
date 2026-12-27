@@ -24,6 +24,7 @@ import re
 import sys
 import time
 from copy import deepcopy
+from fnmatch import fnmatchcase
 from dataclasses import dataclass, field, fields, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -39,7 +40,7 @@ from src.calendar_parser import (
     parse_day_entries as _parse_day_entries,
 )
 from src.calendar_grid import GridError, parse_grid
-from src.calendar_source import FRAME, fetch_grid, is_grid_source
+from src.calendar_source import FRAME, fetch_grid, is_grid_source, month_starts
 from src.domain import DOW_EN, DOW_JP, DailyEntry, JST
 from src.logging_config import configure_logging, get_logger
 from src.masking import (
@@ -125,6 +126,14 @@ class CalendarFetchError(RuntimeError):
     """A fetch or validation failed. Do not advance the observation clock."""
 
     category = FETCH_UNAVAILABLE_WARNING_CATEGORY
+
+
+class CalendarPolicyUnavailable(CalendarFetchError):
+    category = "policy_unavailable"
+
+
+class CalendarPolicyDenied(CalendarFetchError):
+    category = "policy_denied"
 
 
 class CalendarValidationError(CalendarFetchError):
@@ -489,6 +498,79 @@ def _build_public_safe_notification_sections(
     return sections
 
 
+def _grid_headline(entry: DailyEntry, action: str) -> str:
+    day = entry.business_day
+    weekday = DOW_JP[_business_dow_label(day)]
+    event = {"initial": "通知条件が成立", "bonus": "追加条件が成立"}.get(action, "掲載内容が変化")
+    return f"{day:%m/%d}（{weekday}）営業分｜{event}"
+
+
+def _grid_day_text(entry: DailyEntry, action: str, settings: Settings) -> str:
+    percent = f"{entry.ratio * 100:.1f}".removesuffix(".0")
+    lines = [
+        f"全体 {entry.total}人のうち *女性 {entry.female}人*（{percent}%）",
+        f"女性のうち *単独女性 {entry.single_female}人*",
+    ]
+    if action == "bonus":
+        # Report thresholds met now. Prior counts are not stored, so an
+        # increased share cannot be described as an increase in headcount.
+        reasons = []
+        single_min = entry.required_single + settings.bonus_single_delta
+        if entry.single_female >= single_min:
+            reasons.append(f"単独女性{single_min}人以上")
+        if entry.ratio >= settings.bonus_ratio_threshold:
+            reasons.append(f"女性比率{settings.bonus_ratio_threshold * 100:g}%以上")
+        if reasons:
+            lines.append("該当する追加条件　" + "・".join(reasons))
+    elif action == "initial":
+        criteria = [f"単独女性{entry.required_single}人以上", f"女性比率{max(0.40, settings.female_ratio_min) * 100:g}%以上"]
+        if settings.female_min > entry.required_single:
+            criteria.append(f"女性{settings.female_min}人以上")
+        if settings.min_total:
+            criteria.append(f"全体{settings.min_total}人以上")
+        lines.append("通知条件　" + "・".join(criteria))
+    return "\n".join(lines)
+
+
+def _grid_message(
+    stage_notifications: Sequence[Tuple[DailyEntry, str]],
+    newly_met: Sequence[DailyEntry],
+    changed_counts: Sequence[DailyEntry],
+    settings: Settings,
+    observed: str,
+) -> Tuple[str, List[Dict[str, Any]]]:
+    # Use absolute business dates throughout, including after midnight.
+    days = {e.business_day: (e, "changed") for e in changed_counts}
+    days.update((e.business_day, (e, "initial")) for e in newly_met)
+    days.update((e.business_day, (e, action)) for e, action in stage_notifications)
+    rows = [days[day] for day in sorted(days)]
+    headlines = [_grid_headline(entry, action) for entry, action in rows]
+    # Lock-screen previews include events, not participant details.
+    preview = "\n".join([*headlines, f"確認　{observed}（掲示板からの推計）", settings.target_url])
+    title = headlines[0] if len(rows) == 1 else "・".join(f"{day:%m/%d}" for day in sorted(days)) + " 営業分のお知らせ"
+    blocks: List[Dict[str, Any]] = [
+        {"type": "header", "text": {"type": "plain_text", "text": title}},
+        {"type": "context", "elements": [
+            {"type": "plain_text", "text": f"確認　{observed}（掲示板からの推計）"},
+        ]},
+    ]
+    if settings.ping_channel and stage_notifications:
+        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "<!channel>"}})
+    for headline, (entry, action) in zip(headlines, rows):
+        text = _grid_day_text(entry, action, settings)
+        if len(rows) > 1:
+            text = f"*{headline}*\n{text}"
+        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": text}})
+    blocks.append({"type": "context", "elements": [{"type": "plain_text",
+        "text": "「複数」は2人、複数のペアは2組で計算。実際の来店は未確認です。"}]})
+    blocks.append({"type": "actions", "elements": [{
+        "type": "button", "style": "primary",
+        "text": {"type": "plain_text", "text": "カレンダーで最新状況を確認"},
+        "url": settings.target_url,
+    }]})
+    return preview, blocks
+
+
 def _build_slack_blocks(
     stage_notifications: Sequence[Tuple[DailyEntry, str]],
     newly_met: Sequence[DailyEntry],
@@ -501,6 +583,8 @@ def _build_slack_blocks(
     if not (stage_notifications or newly_met or changed_counts):
         return []
     observed = _format_public_state_datetime(observed_at or datetime.now(tz=JST).isoformat())
+    if is_grid_source(settings.target_url):
+        return _grid_message(stage_notifications, newly_met, changed_counts, settings, observed)[1]
     blocks: List[Dict[str, Any]] = [
         {"type": "header", "text": {"type": "plain_text", "text": "Cheekschecker 予約状況の更新", "emoji": False}},
         {"type": "context", "elements": [
@@ -508,9 +592,6 @@ def _build_slack_blocks(
             {"type": "plain_text", "text": "日付は曜日別の締め時刻で区切る営業日です。最新状況はカレンダーで確認してください。"},
         ]},
     ]
-    if is_grid_source(settings.target_url):
-        blocks[0]["text"]["text"] = "予約条件に到達しました" if stage_notifications else "予約状況の更新"
-        blocks[1]["elements"] = [{"type": "plain_text", "text": f"確認 {observed} ・ {logical_today:%m/%d} 営業日基準"}]
     if settings.ping_channel and stage_notifications:
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "<!channel>"}})
     if stage_notifications:
@@ -532,9 +613,6 @@ def _build_slack_blocks(
         )
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "*人数更新*"}})
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": lines}})
-    if is_grid_source(settings.target_url):
-        blocks.append({"type": "context", "elements": [{"type": "plain_text",
-            "text": "掲示板からの推計です。複数は2人、複数のペアは2組として集計し、実際の来店は確認していません。"}]})
     if blocks:
         blocks.append(
             {
@@ -746,7 +824,11 @@ def _robots_path_allowed(
             continue
         if directive == "allow" and not rule_path:
             continue
-        if not target_path.startswith(rule_path):
+        # Only * and the trailing $ have special meaning here. A query
+        # delimiter is literal, not fnmatch's single-character wildcard.
+        pattern = rule_path[:-1] if rule_path.endswith("$") else rule_path + "*"
+        pattern = pattern.replace("[", "[[]").replace("?", "[?]")
+        if not fnmatchcase(target_path, pattern):
             continue
         candidate = (len(rule_path), directive)
         if best_match is None:
@@ -763,24 +845,37 @@ def _robots_path_allowed(
     return best_match[1] == "allow"
 
 
-def check_robots_allow(settings: Settings) -> bool:
+def _require_access(settings: Settings, *, summary_days: int = 0) -> None:
     if not settings.robots_enforce:
-        return True
+        return
     parsed = urlparse(settings.target_url)
     robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
     try:
         response = requests.get(robots_url, timeout=10)
-        if response.status_code in (404, 410):
-            return True
-        if response.status_code != 200:
-            LOGGER.warning("Cannot confirm robots policy (HTTP %s)", response.status_code)
-            return False
-        targets = [settings.target_url]
-        if is_grid_source(settings.target_url):
-            targets.append(urljoin(settings.target_url, FRAME))
-        return all(_robots_path_allowed(response.text, target_url=url) for url in targets)
     except requests.RequestException:
-        LOGGER.warning("Cannot confirm robots policy")
+        raise CalendarPolicyUnavailable("robots.txt request failed") from None
+    if response.status_code in (404, 410):
+        return
+    if response.status_code != 200:
+        raise CalendarPolicyUnavailable(f"robots.txt status {response.status_code}")
+    targets = [settings.target_url]
+    if is_grid_source(settings.target_url):
+        endpoint = urljoin(settings.target_url, FRAME)
+        day = derive_business_day(datetime.now(tz=JST), settings.rollover_hours)
+        targets.extend(
+            f"{endpoint}?year={month.year}&month={month.month}"
+            for month in month_starts(day, summary_days)
+        )
+    if not all(_robots_path_allowed(response.text, target_url=url) for url in targets):
+        raise CalendarPolicyDenied("robots.txt disallows a required path")
+
+
+def check_robots_allow(settings: Settings, *, summary_days: int = 0) -> bool:
+    try:
+        _require_access(settings, summary_days=summary_days)
+        return True
+    except (CalendarPolicyDenied, CalendarPolicyUnavailable) as exc:
+        LOGGER.warning("Observation unavailable: %s", exc.category)
         return False
 
 
@@ -808,9 +903,9 @@ async def fetch_calendar_html(settings: Settings, *, summary_days: int = 0) -> T
 
 
 def _build_user_agent(settings: Settings) -> str:
-    user_agent = DEFAULT_UA
+    user_agent = DEFAULT_USER_AGENT_ID if is_grid_source(settings.target_url) else DEFAULT_UA
     if settings.ua_contact:
-        user_agent = f"{user_agent} {DEFAULT_USER_AGENT_ID} (+{settings.ua_contact})"
+        user_agent = f"{user_agent} (+{settings.ua_contact})"
     return user_agent
 
 
@@ -954,6 +1049,22 @@ def _build_fetch_failure_payload(
     block_text = "\n".join(
         line for line in operational_lines if not line.startswith("詳細:") and line != "前回通知後の抑制: 0回"
     )
+    if is_grid_source(target_url):
+        title = "最新の予約状況を確認できません"
+        reason = (
+            "カレンダーの形式または日付を確認できず、通知の判定を保留しています。"
+            if category == CalendarValidationError.category
+            else "カレンダーを取得できず、通知の判定を保留しています。"
+        )
+        if category == CalendarPolicyDenied.category:
+            reason = "掲載元のアクセス規則に従い、自動取得を見送りました。"
+        elif category == CalendarPolicyUnavailable.category:
+            reason = "掲載元のアクセス規則を確認できないため、自動取得を保留しています。"
+        last_label = f"最後に確認できた日時　{last}" if last != "未記録" else "これまでの確認記録はありません。"
+        attempted = f"確認を試みた日時　{datetime.now(tz=JST):%Y-%m-%d %H:%M} JST"
+        action = "予定を決める前に、カレンダーを直接ご確認ください。"
+        block_text = "\n".join([reason, action, attempted, last_label])
+        fallback = "\n".join([title, block_text, target_url])
     blocks: List[Dict[str, Any]] = [
         {
             "type": "header",
@@ -994,6 +1105,8 @@ def _build_fetch_failure_payload(
     payload = {
         "text": fallback,
         "blocks": blocks,
+        "unfurl_links": False,
+        "unfurl_media": False,
     }
     return payload, fallback, sections
 
@@ -1016,9 +1129,9 @@ def _build_fetch_recovery_payload(
         day = derive_business_day(recovered_at, settings.rollover_hours)
         next_day = day + timedelta(days=1)
         lines = [
-            f"{day:%m/%d}・{next_day:%m/%d}の営業分を続けて2回読み取れたため、自動通知を再開しました。",
-            f"確認日時　{recovered_at.astimezone(JST):%Y/%m/%d %H:%M} JST",
-            "停止中の変化は追跡できていません。現在の掲載状況はカレンダーでご確認ください。",
+            f"{day:%m/%d}・{next_day:%m/%d}営業分を続けて2回確認し、通知の判定を再開しました。",
+            f"確認日時　{recovered_at.astimezone(JST):%Y-%m-%d %H:%M} JST",
+            "停止中の変化は不明です。最新の掲載状況はカレンダーでご確認ください。",
         ]
     fallback = title + "\n" + "\n".join(lines)
     blocks: List[Dict[str, Any]] = [
@@ -1309,23 +1422,16 @@ def process_notifications(
         LOGGER.info("No notifications to send for logical_today=%s", logical_today)
         return state
 
-    blocks = _build_slack_blocks(
-        stage_notifications, newly_met, changed_counts, logical_today, settings,
-        observed_at=state.get("last_fetched_at"),
-    )
     observed = _format_public_state_datetime(state.get("last_fetched_at") or datetime.now(tz=JST).isoformat())
-    payload = {"text": f"Cheekschecker 予約状況の更新\n確認: {observed}\n{fallback}", "blocks": blocks or None, "unfurl_links": False, "unfurl_media": False}
     if is_grid_source(settings.target_url):
-        dates = sorted({e.business_day for e, _ in stage_notifications}
-                       | {e.business_day for e in newly_met + changed_counts})
-        labels = "・".join(d.strftime("%m/%d") for d in dates)
-        payload["text"] = f"{labels} 営業分の予約状況を更新しました。確認 {observed}。掲示板からの推計です。{settings.target_url}"
-        observed_dt = _parse_state_datetime(state.get("last_fetched_at"))
-        if observed_dt and observed_dt.date() != logical_today:
-            for block in blocks:
-                if block.get("type") == "section":
-                    content = block["text"]["text"]
-                    block["text"]["text"] = content.replace("今日: ", "").replace("明日: ", "")
+        preview, blocks = _grid_message(stage_notifications, newly_met, changed_counts, settings, observed)
+    else:
+        blocks = _build_slack_blocks(
+            stage_notifications, newly_met, changed_counts, logical_today, settings,
+            observed_at=state.get("last_fetched_at"),
+        )
+        preview = f"Cheekschecker 予約状況の更新\n確認: {observed}\n{fallback}"
+    payload = {"text": preview, "blocks": blocks or None, "unfurl_links": False, "unfurl_media": False}
     if settings.ping_channel and not blocks:
         payload["text"] = f"<!channel> {payload['text']}"
     notify_slack(payload, settings, fallback_text=step_fallback)
@@ -1652,17 +1758,6 @@ def read_observation(settings: Settings, *, summary_days: int = 0) -> tuple[str,
 
 
 def monitor(settings: Settings, *, output_sanitized: Optional[Path] = None, external_tick: str | None = None) -> None:
-    if not check_robots_allow(settings):
-        LOGGER.warning("Fetch skipped due to robots.txt policy")
-        if os.getenv("GITHUB_ACTIONS") == "true":
-            print("::warning title=Calendar observation skipped::robots policy unavailable or denied")
-        append_step_summary(
-            STEP_SUMMARY_TITLE_MONITOR,
-            [("実行結果", ["robots.txtにより取得をスキップ"])],
-            "robots.txtにより取得をスキップ",
-        )
-        return
-
     now = datetime.now(tz=JST)
     logical_today = derive_business_day(now, settings.rollover_hours)
     state = load_state(logical_today)
@@ -1678,22 +1773,24 @@ def monitor(settings: Settings, *, output_sanitized: Optional[Path] = None, exte
             "この定期イベントは処理済みです。監視状態と通知は変更しません。",
         ])], "独立起動の重複を省略")
         return
-    skip, header_info = should_skip_by_http_headers(settings, state)
-    # Manual artifact requests need the source body even when HEAD matches.
-    if skip and output_sanitized is None:
-        LOGGER.info("Skipping fetch because headers indicate no change")
-        state["last_checked_at"] = now.isoformat()
-        if tick is not None:
-            state["last_external_tick"] = tick.isoformat()
-        save_state(state)
-        append_step_summary(
-            STEP_SUMMARY_TITLE_MONITOR,
-            [("実行結果", ["更新ヘッダーが一致したため取得を省略 (ETag/Last-Modified)", f"前回成功取得: {_format_public_state_datetime(state.get('last_fetched_at'))}"])],
-            "更新ヘッダー一致のため取得を省略",
-        )
-        return
-
     try:
+        # Deduplicate external deliveries before any request, including robots.
+        _require_access(settings)
+        skip, header_info = should_skip_by_http_headers(settings, state)
+        # Manual artifact requests need the source body even when HEAD matches.
+        if skip and output_sanitized is None:
+            LOGGER.info("Skipping fetch because headers indicate no change")
+            state["last_checked_at"] = now.isoformat()
+            if tick is not None:
+                state["last_external_tick"] = tick.isoformat()
+            save_state(state)
+            append_step_summary(
+                STEP_SUMMARY_TITLE_MONITOR,
+                [("実行結果", ["更新ヘッダーが一致したため取得を省略 (ETag/Last-Modified)", f"前回成功取得: {_format_public_state_datetime(state.get('last_fetched_at'))}"])],
+                "更新ヘッダー一致のため取得を省略",
+            )
+            return
+
         html, entries, recovered_at, logical_today = read_observation(settings)
         pending = _warning_throttle_entry(state, MONITOR_FETCH_FAILURE_WARNING_KEY)
         if is_grid_source(settings.target_url) and pending["last_warned_at"] and pending["consecutive_runs"]:
@@ -1705,6 +1802,10 @@ def monitor(settings: Settings, *, output_sanitized: Optional[Path] = None, exte
         detail = _short_error_message(exc)
         message = ("カレンダーの形式または対象日を確認できず、自動判定を保留しました"
                    if isinstance(exc, CalendarValidationError) else "外部サイト取得失敗のため自動判定を保留しました")
+        if isinstance(exc, CalendarPolicyUnavailable):
+            message = "取得元のアクセス規則を確認できず、自動取得を保留しました"
+        elif isinstance(exc, CalendarPolicyDenied):
+            message = "取得元のアクセス規則に従い、自動取得を見送りました"
         if tick is not None:
             state["last_external_tick"] = tick.isoformat()
         LOGGER.warning("%s detail=%s", message, detail)
@@ -1819,9 +1920,9 @@ def summary(
     if raw_output is not None:
         notify = False
 
-    if not check_robots_allow(settings):
+    if not check_robots_allow(settings, summary_days=days):
         LOGGER.warning("Summary skipped due to robots.txt policy")
-        detail = "robots.txt disallowed target"
+        detail = "robots.txt unavailable or denied"
         if raw_output:
             raw_output.parent.mkdir(parents=True, exist_ok=True)
             raw_output.write_text(

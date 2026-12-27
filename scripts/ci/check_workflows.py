@@ -24,7 +24,7 @@ MANUAL_DIAGNOSTIC_ARTIFACTS = {
 }
 
 WRITER_CRONS = {
-    "monitor.yml": "5/10 * * * *",
+    "monitor.yml": "4,9,14,19,24,29,34,39,44,49,54,59 * * * *",
     "summary_weekly.yml": "17 1 * * MON",
     "summary_monthly.yml": "23 2 1 * *",
 }
@@ -161,8 +161,8 @@ def _validate_writer_configuration(path: Path, lines: list[str]) -> list[str]:
     if events.count("workflow_dispatch:") != 1:
         errors.append(f"{path} on.workflow_dispatch must support manual runs")
     concurrency = _mapping_body(clean, "concurrency")
-    if sorted(concurrency) != ["cancel-in-progress: false", "group: public-safe-state-writer"]:
-        errors.append(f"{path} must use public-safe-state-writer concurrency with cancel-in-progress: false")
+    if sorted(concurrency) != ["cancel-in-progress: false", "group: public-safe-state-writer", "queue: max"]:
+        errors.append(f"{path} must use public-safe-state-writer concurrency with cancel-in-progress: false and queue: max")
     if path.name == "monitor.yml":
         ping = "PING_CHANNEL: '0'"
         if ping not in _mapping_body(clean, "env") or any(
@@ -366,7 +366,13 @@ def _validate_allow_fetch_failure_contract(
         expected_manual_if = (
             "if: github.event_name == 'workflow_dispatch' && !inputs.send_monitor_diagnostic && !inputs.external_trigger"
         )
-        if scheduled is None or not _step_has_line(scheduled[1], "if: github.event_name == 'schedule'"):
+        cadence = _find_step_block(blocks, "Check whether another observation is due")
+        if (cadence is None or not _step_has_line(cadence[1], "id: cadence")
+                or not _step_has_line(cadence[1], "if: github.event_name == 'schedule' || (inputs.external_trigger && !inputs.send_monitor_diagnostic)")
+                or not _step_has_line(cadence[1], "run: python scripts/ci/monitor_due.py")
+                or (scheduled is not None and cadence[0] >= scheduled[0])):
+            errors.append(f"{path} cadence must be decided before scheduled monitor")
+        if scheduled is None or not _step_has_line(scheduled[1], "if: github.event_name == 'schedule' && steps.cadence.outputs.due == 'true'"):
             errors.append(f"{path} scheduled monitor must be gated to github.event_name == 'schedule'")
         if scheduled is None or not _step_has_line(scheduled[1], "ALLOW_FETCH_FAILURE: '1'"):
             errors.append(f"{path} scheduled monitor must set ALLOW_FETCH_FAILURE: '1'")
@@ -375,7 +381,7 @@ def _validate_allow_fetch_failure_contract(
         if manual is None or not _step_has_line(manual[1], "ALLOW_FETCH_FAILURE: '0'"):
             errors.append(f"{path} manual monitor must set ALLOW_FETCH_FAILURE: '0'")
         external = _find_step_block(blocks, "Run monitor (independent scheduler)")
-        if external is None or not _step_has_line(external[1], "if: github.event_name == 'workflow_dispatch' && !inputs.send_monitor_diagnostic && inputs.external_trigger"):
+        if external is None or not _step_has_line(external[1], "if: github.event_name == 'workflow_dispatch' && !inputs.send_monitor_diagnostic && inputs.external_trigger && steps.cadence.outputs.due == 'true'"):
             errors.append(f"{path} independent scheduler monitor must be input gated")
         if external is None or not _step_has_line(external[1], "ALLOW_FETCH_FAILURE: '1'"):
             errors.append(f"{path} independent scheduler monitor must allow fetch failure")

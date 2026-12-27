@@ -287,23 +287,92 @@ def test_send_slack_message_redacts_webhook_from_failure_logs_and_exception(monk
     logged = repr(logger.messages)
     assert webhook not in str(exc_info.value)
     assert webhook not in logged
-    assert "[redacted slack webhook]" in logged
+    assert "invalid_payload" not in logged
+    assert "HTTPError (status=500)" in logged
+    assert str(exc_info.value) == "Slack block notification failed: HTTPError (status=500)"
+    assert exc_info.value.__context__ is None
 
 
-def test_send_slack_message_redacts_no_webhook_fallback_preview() -> None:
+def test_missing_webhook_does_not_log_the_fallback_text() -> None:
     logger = _Logger()
     webhook = "https://hooks.slack.com/services/T000/B000/SECRET"
 
     notifications.send_slack_message(
         None,
         {"text": webhook, "blocks": []},
-        webhook,
+        f"{webhook} PRIVATE_FALLBACK /services/T000/B000/SECRET",
         logger=logger,
     )
 
     logged = repr(logger.messages)
     assert webhook not in logged
-    assert "[redacted slack webhook]" in logged
+    assert "/services/" not in logged
+    assert "PRIVATE_FALLBACK" not in logged
+    assert "SLACK_WEBHOOK_URL is not set" in logged
+
+
+@pytest.mark.parametrize(
+    "exc_type,expected",
+    [
+        (notifications.requests.ConnectionError, "ConnectionError"),
+        (notifications.requests.ReadTimeout, "Timeout"),
+        (notifications.requests.RequestException, "RequestException"),
+        (type("PRIVATE_CLASS", (RuntimeError,), {}), "UnexpectedError"),
+    ],
+)
+def test_slack_failures_only_report_known_categories(monkeypatch, exc_type, expected):
+    logger = _Logger()
+
+    def fail(*args, **kwargs):
+        raise exc_type("PRIVATE_DETAIL /services/T000/B000/SECRET?x=token")
+
+    monkeypatch.setattr(notifications.requests, "post", fail)
+    with pytest.raises(RuntimeError) as error:
+        notifications.send_slack_message(
+            "https://hooks.slack.test/services/T000/B000/SECRET",
+            {"text": "PRIVATE_TEXT"}, "PRIVATE_FALLBACK", logger=logger,
+            retry_fallback=False, raise_on_failure=True,
+        )
+
+    assert str(error.value) == f"Slack block notification failed: {expected}"
+    assert error.value.__context__ is None
+    logged = repr(logger.messages)
+    assert expected in logged
+    assert "PRIVATE" not in logged and "/services/" not in logged and "SECRET" not in logged
+
+
+@pytest.mark.parametrize("code", ["429 SECRET", True, 99, 600, None, 429])
+def test_slack_fallback_failure_does_not_echo_untrusted_data(monkeypatch, code):
+    logger = _Logger()
+    attempts = []
+
+    class Response:
+        status_code = code
+
+        @property
+        def text(self):
+            pytest.fail("The error response body must not be accessed")
+
+    def fail(*args, **kwargs):
+        attempts.append(1)
+        raise notifications.requests.HTTPError(
+            "PRIVATE /services/T000/B000/SECRET", response=Response()
+        )
+
+    monkeypatch.setattr(notifications.requests, "post", fail)
+    with pytest.raises(RuntimeError) as error:
+        notifications.send_slack_message(
+            "https://hooks.slack.test/services/T000/B000/SECRET",
+            {"text": "PRIVATE_TEXT"}, "PRIVATE_FALLBACK", logger=logger,
+            retry_fallback=True, raise_on_failure=True,
+        )
+    category = "HTTPError (status=429)" if code == 429 else "HTTPError"
+    assert len(attempts) == 2
+    assert str(error.value) == f"Slack block and fallback notifications failed: {category}"
+    assert error.value.__context__ is None
+    assert [args[1] for level, args, _ in logger.messages if level == "error"] == [
+        category, category,
+    ]
 
 
 def test_build_simple_slack_payload_coerces_and_limits_text() -> None:

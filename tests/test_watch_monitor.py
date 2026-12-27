@@ -873,3 +873,46 @@ def test_post_delivery_summary_failure_keeps_a_consistent_checkpoint(monkeypatch
     assert watch_cheeks.load_state(today)["days"][today.isoformat()]["stage"] == "initial"
     monitor(settings, external_tick=tick)
     assert events == ["history", "accepted"]
+
+
+@pytest.mark.parametrize(
+    "category,reason",
+    [
+        ("calendar_invalid", "形式または日付"),
+        ("fetch_unavailable", "カレンダーを取得できず"),
+    ],
+)
+def test_grid_warning_separates_observation_from_run_diagnostics(category,reason):
+    from src.notifications import normalize_slack_payload
+
+    payload, fallback, sections = watch_cheeks._build_fetch_failure_payload(
+        title="予約の自動通知が止まっています", message="判定保留", detail="SYNTHETIC_PRIVATE",
+        category=category, target_url=watch_cheeks.DEFAULT_TARGET_URL,
+        detail_url="https://github.com/owner/repo/actions/runs/123",
+        consecutive_runs=75, suppressed_runs=12,
+        last_fetched_at="2026-12-02T15:30:00Z",
+    )
+    normalized, _ = normalize_slack_payload(payload, fallback)
+    for text in (normalized["text"], json.dumps(normalized["blocks"], ensure_ascii=False)):
+        assert "最新の予約状況を確認できません" in text
+        assert reason in text and "確認を試みた日時" in text
+        assert "最後に確認できた日時　2026-12-03 00:30 JST" in text
+        assert "カレンダーを直接" in text
+        assert "SYNTHETIC_PRIVATE" not in text and "抑制" not in text and "連続失敗" not in text
+    assert "75回" in str(sections) and "12回" in str(sections)
+    actions = normalized["blocks"][-1]["elements"]
+    assert actions[0]["url"] == watch_cheeks.DEFAULT_TARGET_URL
+    assert actions[0]["style"] == "primary" and "詳細ログ" in actions[1]["text"]["text"]
+    assert not normalized["unfurl_links"] and not normalized["unfurl_media"]
+
+
+def test_grid_recovery_identifies_both_shifts_and_gap_without_alert_claim():
+    payload, fallback, _ = watch_cheeks._build_fetch_recovery_payload(
+        make_settings(target_url=watch_cheeks.DEFAULT_TARGET_URL),
+        recovered_at=datetime(2027,1,1,2,30,tzinfo=watch_cheeks.JST), consecutive_runs=75,
+    )
+    for text in (fallback, json.dumps(payload["blocks"], ensure_ascii=False)):
+        assert "監視が復旧" in text and "12/31・01/01営業分" in text
+        assert "2回確認" in text and "2027-01-01 02:30 JST" in text
+        assert "停止中の変化は不明" in text and "カレンダー" in text
+        assert "成立" not in text and "<!channel>" not in text

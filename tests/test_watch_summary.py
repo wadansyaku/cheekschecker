@@ -66,7 +66,7 @@ def stub_summary_dependencies(monkeypatch: pytest.MonkeyPatch, bundle: SummaryBu
     async def fake_fetch_calendar_html(settings):
         return "<html />", {}
 
-    monkeypatch.setattr("watch_cheeks.check_robots_allow", lambda settings: True)
+    monkeypatch.setattr("watch_cheeks.check_robots_allow", lambda settings, **kwargs: True)
     monkeypatch.setattr("watch_cheeks.fetch_calendar_html", fake_fetch_calendar_html)
     monkeypatch.setattr("watch_cheeks.parse_day_entries", lambda html, settings, reference_date: bundle.period_days)
     monkeypatch.setattr("watch_cheeks.update_masked_history", lambda entries, settings: None)
@@ -237,7 +237,7 @@ def test_summary_writes_fetch_failure_marker_when_allowed(
 
     captured = []
 
-    monkeypatch.setattr("watch_cheeks.check_robots_allow", lambda settings: True)
+    monkeypatch.setattr("watch_cheeks.check_robots_allow", lambda settings, **kwargs: True)
     monkeypatch.setattr("watch_cheeks.fetch_calendar_html", failing_fetch_calendar_html)
     monkeypatch.setattr("watch_cheeks.notify_slack", lambda body, settings: captured.append(body))
 
@@ -259,7 +259,7 @@ def test_summary_writes_robots_failure_marker(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     captured = []
-    monkeypatch.setattr("watch_cheeks.check_robots_allow", lambda settings: False)
+    monkeypatch.setattr("watch_cheeks.check_robots_allow", lambda settings, **kwargs: False)
     monkeypatch.setattr("watch_cheeks.notify_slack", lambda body, settings: captured.append(body))
 
     raw_path = tmp_path / "weekly_summary_raw.json"
@@ -280,7 +280,7 @@ def test_summary_raises_fetch_failure_when_not_allowed(monkeypatch: pytest.Monke
     async def failing_fetch_calendar_html(settings):
         raise CalendarFetchError("connect timeout")
 
-    monkeypatch.setattr("watch_cheeks.check_robots_allow", lambda settings: True)
+    monkeypatch.setattr("watch_cheeks.check_robots_allow", lambda settings, **kwargs: True)
     monkeypatch.setattr("watch_cheeks.fetch_calendar_html", failing_fetch_calendar_html)
 
     with pytest.raises(CalendarFetchError):

@@ -66,6 +66,7 @@ def _summary_weekly_workflow_lines() -> list[str]:
         "concurrency:",
         "  group: public-safe-state-writer",
         "  cancel-in-progress: false",
+        "  queue: max",
         "jobs:",
         "  summary:",
         "    permissions:",
@@ -104,7 +105,7 @@ def _monitor_workflow_lines(
     return [
         "on:",
         "  schedule:",
-        "    - cron: '5/10 * * * *'",
+        "    - cron: '4,9,14,19,24,29,34,39,44,49,54,59 * * * *'",
         "  workflow_dispatch:",
         "    inputs:",
         "      send_monitor_diagnostic:",
@@ -123,6 +124,7 @@ def _monitor_workflow_lines(
         "concurrency:",
         "  group: public-safe-state-writer",
         "  cancel-in-progress: false",
+        "  queue: max",
         "jobs:",
         "  monitor:",
         "    permissions:",
@@ -130,9 +132,13 @@ def _monitor_workflow_lines(
         "    steps:",
         "      - name: Sync public-safe artifacts",
         "        run: git pull --rebase --autostash origin main",
+        "      - name: Check whether another observation is due",
+        "        id: cadence",
+        "        if: github.event_name == 'schedule' || (inputs.external_trigger && !inputs.send_monitor_diagnostic)",
+        "        run: python scripts/ci/monitor_due.py",
         "      - name: Run monitor (scheduled)",
         "        id: monitor_scheduled",
-        f"        if: {scheduled_if}",
+        f"        if: {scheduled_if} && steps.cadence.outputs.due == 'true'",
         "        env:",
         "          ALLOW_FETCH_FAILURE: '1'",
         "        run: python watch_cheeks.py monitor",
@@ -168,7 +174,7 @@ def _monitor_workflow_lines(
         "          retention-days: 3",
         "      - name: Run monitor (independent scheduler)",
         "        id: monitor_external",
-        "        if: github.event_name == 'workflow_dispatch' && !inputs.send_monitor_diagnostic && inputs.external_trigger",
+        "        if: github.event_name == 'workflow_dispatch' && !inputs.send_monitor_diagnostic && inputs.external_trigger && steps.cadence.outputs.due == 'true'",
         "        env:",
         "          ALLOW_FETCH_FAILURE: '1'",
         "        run: python watch_cheeks.py monitor",
@@ -600,3 +606,16 @@ def test_legacy_node20_action_refs_are_rejected() -> None:
     errors = validate_public_safe_workflow_contract(Path(".github/workflows/test.yml"), lines)
 
     assert any("legacy Node 20 action actions/checkout@v4" in error for error in errors)
+
+
+@pytest.mark.parametrize("name", WRITERS)
+def test_writers_keep_more_than_one_pending_run(name: str) -> None:
+    lines = _writer(name)
+    lines.remove("  queue: max")
+    assert any("queue: max" in error for error in validate_public_safe_workflow_contract(Path(name), lines))
+
+
+def test_schedule_guard_cannot_be_removed() -> None:
+    lines = _writer("monitor.yml")
+    lines.remove("        id: cadence")
+    assert any("cadence" in error for error in validate_public_safe_workflow_contract(Path("monitor.yml"), lines))

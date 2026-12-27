@@ -20,11 +20,12 @@ env:
   ROBOTS_ENFORCE: '1'
   MASK_LEVEL: '1'
   ROLLOVER_HOURS_JSON: '{"Sun":2,"Mon":0,"Tue":5,"Wed":5,"Thu":5,"Fri":6,"Sat":6}'
-  UA_CONTACT: 'mailto:example@example.com'
+  UA_CONTACT: 'https://github.com/wadansyaku/cheekschecker'
 
 concurrency:
   group: public-safe-state-writer
   cancel-in-progress: false
+  queue: max
 
 jobs:
   summary:
@@ -115,7 +116,7 @@ jobs:
             exit 0
           fi
           python scripts/ci/build_slack_failure_payload.py > slack_failure_payload.json
-          if ! curl --fail-with-body --show-error --silent --max-time 10 -X POST "$SLACK_WEBHOOK_URL" \
+          if ! curl --fail-with-body --show-error --silent --max-time 10 -X POST "$SLACK_WEBHOOK_URL" --output /dev/null \
             -H 'Content-Type: application/json' \
             --data-binary @slack_failure_payload.json; then
             echo "Slack failure notification failed" >&2

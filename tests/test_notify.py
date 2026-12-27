@@ -431,3 +431,81 @@ def test_initial_notification_has_one_day_entry_and_accessible_context(monkeypat
     assert payload["blocks"][0]["type"] == "header"
     assert "営業日: 2024-01-10" in json.dumps(payload["blocks"], ensure_ascii=False)
     assert payload["unfurl_links"] is False
+
+
+def test_grid_notification_targets_next_shift_after_midnight(monkeypatch, tmp_path):
+    import watch_cheeks as w
+    from src.notifications import normalize_slack_payload
+
+    previous_shift = date(2026, 12, 31)
+    entry = replace(
+        make_entry(5, 6, business_day=date(2027, 1, 1)),
+        required_single=5, total=14, male=8, ratio=0.4286,
+    )
+    captured = []
+    monkeypatch.setattr(w, "MONITOR_STATE_PATH", tmp_path / "monitor_state.json")
+    monkeypatch.setattr(w, "notify_slack", lambda payload, *a, **kw: captured.append(payload))
+    process_notifications(
+        [entry],
+        settings=make_settings(target_url=w.DEFAULT_TARGET_URL),
+        logical_today=previous_shift,
+        state={"days": {}, "last_fetched_at": "2026-12-31T17:30:00+00:00"},
+    )
+    payload, _ = normalize_slack_payload(captured[0], "")
+    preview = payload["text"]
+    assert preview.startswith("01/01（金）営業分｜通知条件が成立")
+    assert "2027-01-01 02:30 JST" in preview
+    assert "推計" in preview and w.DEFAULT_TARGET_URL in preview
+    assert all(word not in preview for word in ("女性", "男性", "人", "%", "追加", "12/31"))
+    assert payload["blocks"][0]["text"]["text"] == preview.splitlines()[0]
+    content = json.dumps(payload["blocks"], ensure_ascii=False)
+    assert "今日" not in content and "明日" not in content and "12/31" not in content
+    assert "単独女性5人以上" in content and "女性比率40%以上" in content
+    assert "全体 14人" in content and "42.9%" in content and "来店は未確認" in content
+    assert payload["blocks"][-1]["elements"][0]["url"] == w.DEFAULT_TARGET_URL
+    assert payload["blocks"][-1]["elements"][0]["style"] == "primary"
+    assert not payload["unfurl_links"] and not payload["unfurl_media"]
+
+
+@pytest.mark.parametrize(
+    "single,female,expected,absent",
+    [
+        (3, 6, "女性比率50%以上", "単独女性5人以上"),
+        (5, 5, "単独女性5人以上", "女性比率50%以上"),
+        (5, 6, "単独女性5人以上・女性比率50%以上", "増加"),
+    ],
+)
+def test_grid_update_reports_only_matching_bonus_conditions(single, female, expected, absent):
+    import watch_cheeks as w
+
+    entry = replace(
+        make_entry(single, female),
+        male=12-female, total=12, ratio=round(female / 12, 4),
+    )
+    settings = make_settings(target_url=w.DEFAULT_TARGET_URL)
+    preview, blocks = w._grid_message([(entry, "bonus")], [], [], settings, "2024-01-10 11:00 JST")
+    assert preview.startswith("01/10（水）営業分｜追加条件が成立")
+    assert all(word not in preview for word in ("女性", "人", "増加", "%"))
+    content = json.dumps(blocks, ensure_ascii=False)
+    assert expected in content and absent not in content
+    assert "増加" not in content and "<!channel>" not in content
+
+
+def test_grid_two_dates_have_their_own_actions_in_preview_and_blocks():
+    import watch_cheeks as w
+
+    today = make_entry(3, 5)
+    tomorrow = make_entry(5, 6, business_day=today.business_day + timedelta(days=1))
+    settings = make_settings(target_url=w.DEFAULT_TARGET_URL)
+    preview, blocks = w._grid_message(
+        [(tomorrow, "bonus"), (today, "initial")], [], [today], settings, "2024-01-10 08:00 JST",
+    )
+    assert preview.splitlines()[:2] == [
+        "01/10（水）営業分｜通知条件が成立",
+        "01/11（木）営業分｜追加条件が成立",
+    ]
+    sections = [block["text"]["text"] for block in blocks if block["type"] == "section"]
+    assert len(sections) == 2
+    assert all(section.startswith(f"*{headline}*") for section, headline in zip(sections, preview.splitlines()))
+    assert "追加条件" not in sections[0]
+    assert "追加条件" in sections[1]

@@ -48,7 +48,7 @@ WARNING_THROTTLE_KEYS = (
     "weekly_fetch_failure",
     "monthly_fetch_failure",
 )
-WARNING_CATEGORY_VALUES = {"fetch_unavailable", "calendar_invalid"}
+WARNING_CATEGORY_VALUES = {"fetch_unavailable", "calendar_invalid", "policy_denied", "policy_unavailable"}
 
 DEFAULT_SAFE_MASK_LABELS = {
     label

@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 import requests
-
 
 LOGGER = logging.getLogger(__name__)
 
@@ -25,13 +23,8 @@ SLACK_HEADER_TEXT_MAX = 150
 SLACK_BUTTON_TEXT_MAX = 75
 SLACK_BUTTON_URL_MAX = 3000
 SLACK_TRUNCATION_SUFFIX = "... [truncated]"
-SLACK_LOG_PREVIEW_MAX = 500
 SLACK_DEFAULT_FALLBACK = "Cheekschecker notification"
 SLACK_DEFAULT_SECTION_TEXT = "Notification detail unavailable"
-_SLACK_WEBHOOK_RE = re.compile(
-    r"https://hooks\.slack(?:-gov)?(?:\.com|\.test)/services/[^\s)>\]\"']+"
-)
-_URL_RE = re.compile(r"https?://[^\s)>\]\"']+")
 
 
 def _logger_or_default(logger: Optional[Any]) -> Any:
@@ -234,27 +227,30 @@ def normalize_slack_payload(
     return normalized, fallback
 
 
-def _redact_urls(text: str) -> str:
-    text = _SLACK_WEBHOOK_RE.sub("[redacted slack webhook]", text)
-    return _URL_RE.sub("[redacted url]", text)
+def _exception_summary(exc: Exception) -> str:
+    """Public logs may include a fixed category and a validated HTTP code only.
 
+    In particular, connection errors can contain the webhook path without a
+    hostname. Neither the exception text nor a remote response body is safe.
+    """
+    if isinstance(exc, requests.Timeout):
+        category = "Timeout"
+    elif isinstance(exc, requests.ConnectionError):
+        category = "ConnectionError"
+    elif isinstance(exc, requests.HTTPError):
+        category = "HTTPError"
+    elif isinstance(exc, requests.RequestException):
+        category = "RequestException"
+    else:
+        return "UnexpectedError"
 
-def _safe_log_preview(value: Any, *, max_length: int = SLACK_LOG_PREVIEW_MAX) -> str:
-    return _redact_urls(_truncate_text(_clean_text(value), max_length))
-
-
-def _exception_summary(exc: BaseException) -> str:
-    message = _redact_urls(_clean_text(exc, fallback=exc.__class__.__name__))
-    response = getattr(exc, "response", None)
-    status_code = getattr(response, "status_code", None)
-    response_text = _clean_text(getattr(response, "text", ""), fallback="")
-    if response_text:
-        response_text = _safe_log_preview(response_text, max_length=220)
-    if status_code is not None and response_text:
-        message = f"{message} (status={status_code}, body={response_text})"
-    elif status_code is not None:
-        message = f"{message} (status={status_code})"
-    return _safe_log_preview(message, max_length=600)
+    try:
+        code = getattr(exc.response, "status_code", None)
+    except Exception:  # noqa: BLE001 - diagnostics must not expose a failing response adapter
+        return category
+    if type(code) is int and 100 <= code <= 599:
+        return f"{category} (status={code})"
+    return category
 
 
 def append_step_summary(
@@ -283,8 +279,8 @@ def append_step_summary(
                     handle.write("\n")
             else:
                 handle.write(f"{fallback or empty_fallback}\n\n")
-    except OSError as exc:  # pragma: no cover - filesystem edge cases
-        log.debug("Failed to append step summary: %s", exc)
+    except OSError:  # pragma: no cover - filesystem edge cases
+        log.debug("Failed to append step summary")
 
 
 def send_slack_message(
@@ -301,32 +297,26 @@ def send_slack_message(
     payload, fallback_text = normalize_slack_payload(payload, fallback_text)
     if not webhook:
         log.warning("SLACK_WEBHOOK_URL is not set; skipping Slack notification")
-        log.info(
-            "Fallback summary (no webhook, %d chars): %s",
-            len(fallback_text),
-            _safe_log_preview(fallback_text),
-        )
         if raise_on_failure:
             raise RuntimeError("SLACK_WEBHOOK_URL is not set")
         return
 
-    block_error: Exception | None = None
     try:
         response = requests.post(webhook, json=payload, timeout=timeout)
         response.raise_for_status()
         log.info("Slack notification sent via block kit")
         return
-    except Exception as exc:  # pragma: no cover - network variability
-        block_error = exc
-        log.error("Slack block send failed: %s", _exception_summary(exc))
+    except Exception as exc:
+        detail = _exception_summary(exc)
+        unconfirmed = isinstance(exc, (requests.Timeout, requests.ConnectionError))
+        log.error("Slack block send failed: %s", detail)
 
     # The server may already have accepted a POST when its response was lost.
-    if isinstance(block_error, (requests.Timeout, requests.ConnectionError)):
+    if unconfirmed:
         log.warning("Slack delivery is unconfirmed. Skipping immediate fallback.")
         retry_fallback = False
     if not retry_fallback:
         if raise_on_failure:
-            detail = _exception_summary(block_error) if block_error else "unknown error"
             raise RuntimeError(f"Slack block notification failed: {detail}") from None
         return
 
@@ -334,12 +324,14 @@ def send_slack_message(
         response = requests.post(webhook, json={"text": fallback_text}, timeout=timeout)
         response.raise_for_status()
         log.info("Slack fallback text sent")
-    except Exception as exc:  # pragma: no cover - network variability
-        log.error("Slack fallback also failed: %s", _exception_summary(exc))
-        if raise_on_failure:
-            raise RuntimeError(
-                f"Slack block and fallback notifications failed: {_exception_summary(exc)}"
-            ) from None
+        return
+    except Exception as exc:
+        detail = _exception_summary(exc)
+        log.error("Slack fallback also failed: %s", detail)
+
+    # Raise outside the handler so no raw exception survives as __context__.
+    if raise_on_failure:
+        raise RuntimeError(f"Slack block and fallback notifications failed: {detail}") from None
 
 
 def build_simple_slack_payload(message: str, title: str) -> Tuple[Dict[str, Any], str]:
