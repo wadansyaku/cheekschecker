@@ -77,6 +77,16 @@ def test_transport_stops_at_split_form_and_follows_only_calendar(monkeypatch):
         (PARENT, b"\xff<form>"),
         (PARENT, b"<form>"),
     ],
+    # Keep the 256 KiB size-limit fixture and HTML out of verbose runner logs.
+    ids=[
+        "duplicate-frame",
+        "foreign-frame",
+        "wrong-month",
+        "truncated",
+        "over-limit",
+        "encoding",
+        "empty-grid",
+    ],
 )
 def test_reject_mismatches(monkeypatch, parent, body):
     monkeypatch.setattr(source.time, "sleep", lambda seconds: None)
