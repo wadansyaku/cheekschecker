@@ -3,6 +3,7 @@ import json
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -124,72 +125,131 @@ def test_process_notifications_does_not_mention_channel_for_count_update_only(
     assert "@channel" not in rendered
 
 
-def test_evaluate_stage_transition_flow():
-    now_ts = 1000
+def _transition(entry, previous, ts, *, cooldown=60):
+    return evaluate_stage_transition(
+        entry,
+        previous,
+        now_ts=ts,
+        cooldown_seconds=cooldown,
+        bonus_single_delta=2,
+        bonus_ratio_threshold=0.5,
+    )
+
+
+@pytest.mark.parametrize(
+    "strong",
+    [
+        replace(make_entry(3, 4), male=4, total=8, ratio=0.5),
+        replace(make_entry(5, 5), male=7, total=12, ratio=0.4167),
+    ],
+    ids=["ratio-threshold", "single-threshold"],
+)
+def test_only_first_upward_crossing_triggers_bonus(strong):
+    base = replace(make_entry(3, 4), male=6, total=10, ratio=0.4)
+    assert _transition(base, None, 1000) == ("initial", "initial", 1000)
+    previous = {"met": True, "stage": "initial", "last_notified_at": 1000}
+    assert _transition(base, previous, 1005) == (None, "initial", 1000)
+    assert _transition(strong, previous, 1010) == ("bonus", "bonus", 1010)
+    previous.update(stage="bonus", last_notified_at=1010)
+    assert _transition(base, previous, 1070) == (None, "bonus", 1010)
+    assert _transition(strong, previous, 1080) == (None, "bonus", 1010)
+    assert _transition(strong, None, 1000) == ("initial", "bonus", 1000)
+
+
+@pytest.mark.parametrize("stage", ["initial", "bonus"])
+def test_rearm_requires_two_misses_and_cooldown_since_delivery(stage):
+    missed = replace(make_entry(1, 2), meets=False)
+    previous = {"met": True, "stage": stage, "last_notified_at": 1000}
+    assert _transition(missed, previous, 1200) == (None, stage, 1000)
+    assert _transition(missed, previous, 1001, cooldown=0) == (None, stage, 1000)
+    previous["met"] = False
+    assert _transition(missed, previous, 1059) == (None, stage, 1000)
+    assert _transition(missed, previous, 1060) == (None, "none", None)
+
+
+@pytest.mark.parametrize("starts_strong", [True, False])
+def test_144_identical_readings_send_one_alert_after_state_reload(
+    monkeypatch, tmp_path, starts_strong
+):
+    path = tmp_path / "monitor_state.json"
+    monkeypatch.setattr("watch_cheeks.MONITOR_STATE_PATH", path)
+    captured = []
+    monkeypatch.setattr(
+        "watch_cheeks.notify_slack", lambda payload, settings, **kwargs: captured.append(payload)
+    )
+    settings = make_settings(ping_channel=True, cooldown_minutes=180)
     entry = make_entry(3, 4)
+    if not starts_strong:
+        entry = replace(entry, male=6, total=10, ratio=0.4)
+    start = 1_700_000_000
+    monkeypatch.setattr("watch_cheeks.time", SimpleNamespace(time=lambda: start + index * 600))
+    for index in range(144):
+        process_notifications([entry], settings=settings, logical_today=entry.business_day)
 
-    action, stage, last = evaluate_stage_transition(
-        entry,
-        None,
-        now_ts=now_ts,
-        cooldown_seconds=60,
-        bonus_single_delta=2,
-        bonus_ratio_threshold=0.5,
-    )
-    assert action == "initial"
-    assert stage == "initial"
-    assert last == now_ts
+    assert len(captured) == 1
+    assert "初回" in captured[0]["text"]
+    assert json.dumps(captured).count("<!channel>") == 1
+    saved = json.loads(path.read_text())["days"][entry.business_day.isoformat()]
+    assert saved == {
+        "stage": "bonus" if starts_strong else "initial",
+        "met": True,
+        "last_notified_at": start,
+    }
 
-    # No bonus yet
-    action, stage, last = evaluate_stage_transition(
-        entry,
-        {"stage": "initial", "last_notified_at": now_ts, "met": True},
-        now_ts=now_ts + 10,
-        cooldown_seconds=60,
-        bonus_single_delta=2,
-        bonus_ratio_threshold=0.5,
-    )
-    assert action == "bonus"
-    assert stage == "bonus"
-    assert last == now_ts + 10
 
-    # Additional improvement within cooldown does not re-trigger
-    entry_bonus = make_entry(5, 6)
-    action, stage, last = evaluate_stage_transition(
-        entry_bonus,
-        {"stage": "bonus", "last_notified_at": now_ts + 10, "met": True},
-        now_ts=now_ts + 20,
-        cooldown_seconds=60,
-        bonus_single_delta=2,
-        bonus_ratio_threshold=0.5,
+def test_single_miss_does_not_cause_newly_met_but_sustained_exit_rearms(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr("watch_cheeks.MONITOR_STATE_PATH", tmp_path / "monitor_state.json")
+    captured = []
+    monkeypatch.setattr(
+        "watch_cheeks.notify_slack", lambda payload, settings, **kwargs: captured.append(payload)
     )
-    assert action is None
-    assert stage == "bonus"
-    assert last == now_ts + 10
-    
-    # Cooldown retains bonus stage
-    action, stage, last = evaluate_stage_transition(
-        entry_bonus,
-        {"stage": "bonus", "last_notified_at": now_ts + 20, "met": True},
-        now_ts=now_ts + 40,
-        cooldown_seconds=60,
-        bonus_single_delta=2,
-        bonus_ratio_threshold=0.5,
-    )
-    assert action is None
-    assert stage == "bonus"
+    settings = make_settings(cooldown_minutes=180)
+    strong = make_entry(3, 4)
+    miss = replace(make_entry(1, 2), meets=False)
+    monkeypatch.setattr("watch_cheeks.time", SimpleNamespace(time=lambda: 1_700_000_000 + minute * 60))
+    for minute, entry, count in [
+        (0, strong, 1), (10, miss, 1), (20, strong, 1),
+        (180, miss, 1), (190, strong, 1),
+        (200, miss, 1), (210, miss, 1), (220, strong, 2),
+    ]:
+        process_notifications([entry], settings=settings, logical_today=entry.business_day)
+        assert len(captured) == count
+    assert all("初回" in payload["text"] for payload in captured)
 
-    # Cooldown elapsed resets stage to initial without action
-    action, stage, last = evaluate_stage_transition(
-        entry_bonus,
-        {"stage": "bonus", "last_notified_at": now_ts + 20, "met": True},
-        now_ts=now_ts + 100,
-        cooldown_seconds=60,
-        bonus_single_delta=2,
-        bonus_ratio_threshold=0.5,
-    )
-    assert action is None
-    assert stage == "initial"
+
+def test_bonus_retry_preserves_accepted_initial_without_duplicate_after_success(
+    monkeypatch, tmp_path
+):
+    path = tmp_path / "monitor_state.json"
+    monkeypatch.setattr("watch_cheeks.MONITOR_STATE_PATH", path)
+    attempts = []
+
+    def send(payload, settings, **kwargs):
+        attempts.append(payload["text"])
+        if len(attempts) == 2:
+            raise RuntimeError("rejected")
+
+    monkeypatch.setattr("watch_cheeks.notify_slack", send)
+    strong = make_entry(3, 4)
+    base = replace(strong, male=6, total=10, ratio=0.4)
+    settings = make_settings()
+
+    def deliver(entry):
+        process_notifications([entry], settings=settings, logical_today=entry.business_day)
+
+    deliver(base)
+    before = path.read_bytes()
+    with pytest.raises(RuntimeError, match="rejected"):
+        deliver(strong)
+    assert path.read_bytes() == before
+    deliver(strong)
+    deliver(strong)
+    assert len(attempts) == 3
+    assert "初回" in attempts[0]
+    assert all("追加" in text for text in attempts[1:])
+    assert json.loads(path.read_text())["days"][strong.business_day.isoformat()]["stage"] == "bonus"
 
 
 def test_process_notifications_filters_past(monkeypatch, tmp_path):
@@ -342,7 +402,7 @@ def test_failed_delivery_keeps_state_and_retries_next_run(monkeypatch, tmp_path)
     process_notifications([entry], settings=settings, logical_today=entry.business_day, state=original)
     assert len(calls) == 2
     saved = json.loads(path.read_text())
-    assert saved["days"][entry.business_day.isoformat()]["stage"] == "initial"
+    assert saved["days"][entry.business_day.isoformat()]["stage"] == "bonus"
     assert saved["days"][entry.business_day.isoformat()]["last_notified_at"] is not None
 
 

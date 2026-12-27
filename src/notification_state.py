@@ -38,37 +38,33 @@ def evaluate_stage_transition(
     bonus_single_delta: int,
     bonus_ratio_threshold: float,
 ) -> Tuple[Optional[str], str, Optional[int]]:
+    """Track the highest notified level for the current qualifying episode.
+
+    The action labels this message, while stage records which levels it covered.
+    The caller persists the current observation in met, even when no alert is due.
+    """
+    previous = prev_state or {}
+    stage = coerce_stage(previous.get("stage"))
+    last = coerce_last_notified(previous.get("last_notified_at"))
+
     if not entry.meets:
-        return None, "none", None
+        # A single dip is not enough to re-arm. The cooldown is measured
+        # from the last accepted notification, not the first missed reading.
+        consecutive_misses = previous.get("met") is False
+        cooled_down = last is None or now_ts - last >= cooldown_seconds
+        if stage == "none" or (consecutive_misses and cooled_down):
+            return None, "none", None
+        return None, stage, last
 
-    prev_stage = coerce_stage(prev_state.get("stage")) if prev_state else "none"
-    prev_last = coerce_last_notified(prev_state.get("last_notified_at")) if prev_state else None
-
-    stage = prev_stage
-    last = prev_last
-    action: Optional[str] = None
-
-    bonus_by_single = entry.single_female >= entry.required_single + bonus_single_delta
-    bonus_by_ratio = entry.ratio >= bonus_ratio_threshold
-
+    at_bonus = (
+        entry.single_female >= entry.required_single + bonus_single_delta
+        or entry.ratio >= bonus_ratio_threshold
+    )
     if stage == "none":
-        action = "initial"
-        stage = "initial"
-        last = now_ts
-    elif stage == "initial":
-        if bonus_by_single or bonus_by_ratio:
-            action = "bonus"
-            stage = "bonus"
-            last = now_ts
-    elif stage == "bonus":
-        if last is None or now_ts - last >= cooldown_seconds:
-            stage = "initial"
-    else:
-        stage = "initial"
-        action = "initial"
-        last = now_ts
-
-    return action, stage, last
+        return "initial", "bonus" if at_bonus else "initial", now_ts
+    if stage == "initial" and at_bonus:
+        return "bonus", "bonus", now_ts
+    return None, stage, last
 
 
 __all__ = [

@@ -45,6 +45,11 @@ def build_report(
     gaps = [(end - start).total_seconds() / 60 for start, end in pairwise(starts)]
     checked = state.get("last_checked_at") or state.get("last_fetched_at")
     check_age = _age(checked, now)
+    fetch_age = _age(state.get("last_fetched_at"), now)
+    warning = state.get("warning_throttle")
+    failure = warning.get("monitor_fetch_failure") if isinstance(warning, dict) else None
+    streak = failure.get("consecutive_runs") if isinstance(failure, dict) else 0
+    pending = isinstance(streak, int) and streak > 0
     return {
         "generated_at": now.isoformat(),
         "scheduled_run_count": len(scheduled),
@@ -61,7 +66,12 @@ def build_report(
             "over_30_minutes": sum(gap > 30 for gap in gaps),
         },
         "successful_check_age_minutes": check_age,
-        "successful_fetch_age_minutes": _age(state.get("last_fetched_at"), now),
+        "successful_fetch_age_minutes": fetch_age,
+        "source_status": (
+            "failure_or_recovery_pending" if pending
+            else "unknown" if fetch_age is None
+            else "overdue" if fetch_age > 30 else "recent"
+        ),
         "current_check_status": (
             "unknown"
             if check_age is None
@@ -70,7 +80,7 @@ def build_report(
         "historical_schedule_status": (
             "unknown"
             if not gaps
-            else "delayed" if statistics.median(gaps) > 30 else "regular"
+            else "delayed" if max(gaps) > 30 else "regular"
         ),
     }
 

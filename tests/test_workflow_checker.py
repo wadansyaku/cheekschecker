@@ -1,8 +1,11 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from scripts.ci.check_workflows import (
     MONITOR_CHECKPOINT_IF,
+    main,
     validate_public_safe_workflow_contract,
 )
 
@@ -48,13 +51,12 @@ def _notify_failure_step(
     ]
 
 
-def _summary_weekly_workflow_lines(
-    *,
-    artifact_if: str = "github.event_name == 'workflow_dispatch'",
-    missing_files: str = "error",
-    retention: str = "3",
-) -> list[str]:
+def _summary_weekly_workflow_lines() -> list[str]:
     return [
+        "on:",
+        "  schedule:",
+        "    - cron: '17 1 * * MON'",
+        "  workflow_dispatch:",
         "permissions:",
         "  contents: read",
         "env:",
@@ -63,6 +65,7 @@ def _summary_weekly_workflow_lines(
         "  ROBOTS_ENFORCE: '1'",
         "concurrency:",
         "  group: public-safe-state-writer",
+        "  cancel-in-progress: false",
         "jobs:",
         "  summary:",
         "    permissions:",
@@ -70,29 +73,18 @@ def _summary_weekly_workflow_lines(
         "    steps:",
         "      - name: Sync masked history",
         "        run: git pull --rebase --autostash origin main",
-        "      - name: Webhook疎通テスト",
-        "        if: github.event_name == 'workflow_dispatch'",
-        "        env:",
-        "          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}",
-        "        run: python summarize.py --period weekly --ping-only",
         "      - name: Collect weekly dataset",
         "        env:",
         "          ALLOW_FETCH_FAILURE: ${{ github.event_name == 'schedule' && '1' || '0' }}",
         "        run: python watch_cheeks.py summary --days 7 --raw-output weekly_summary_raw.json --no-notify",
-        "      - name: Upload raw weekly summary",
-        f"        if: {artifact_if}",
-        "        uses: actions/upload-artifact@v7",
-        "        with:",
-        "          name: weekly-summary-raw",
-        "          path: weekly_summary_raw.json",
-        f"          if-no-files-found: {missing_files}",
-        f"          retention-days: {retention}",
         "      - name: Generate weekly summary artifact",
         "        run: python summarize.py --period weekly --raw-data weekly_summary_raw.json --history history_masked.json --output summary_masked.json --no-notify",
         "      - name: Commit public-safe archives",
         "        env:",
         "          WRITER_REF: ${{ github.ref_name }}",
         "        run: |",
+        "          git pull --rebase --autostash origin main",
+        "          python scripts/ci/check_public_artifacts.py",
         "          git add monitor_state.json history_masked.json summary_masked.json",
         '          python scripts/ci/push_with_retry.py "$WRITER_REF"',
         "      - name: Notify weekly summary",
@@ -111,6 +103,8 @@ def _monitor_workflow_lines(
 ) -> list[str]:
     return [
         "on:",
+        "  schedule:",
+        "    - cron: '5/10 * * * *'",
         "  workflow_dispatch:",
         "    inputs:",
         "      send_monitor_diagnostic:",
@@ -124,9 +118,11 @@ def _monitor_workflow_lines(
         "  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'",
         "  TZ: Asia/Tokyo",
         "  ROBOTS_ENFORCE: '1'",
+        "  PING_CHANNEL: '0'",
         "  WARNING_THROTTLE_MINUTES: '180'",
         "concurrency:",
         "  group: public-safe-state-writer",
+        "  cancel-in-progress: false",
         "jobs:",
         "  monitor:",
         "    permissions:",
@@ -187,28 +183,99 @@ def _monitor_workflow_lines(
         "        env:",
         "          WRITER_REF: ${{ github.ref_name }}",
         "        run: |",
+        "          git pull --rebase --autostash origin main",
         "          python scripts/ci/check_public_artifacts.py",
         "          git add monitor_state.json history_masked.json",
         '          python scripts/ci/push_with_retry.py "$WRITER_REF"',
     ] + _notify_failure_step("Monitor Calendar")
 
 
-def test_summary_raw_artifact_must_be_manual_only() -> None:
-    errors = validate_public_safe_workflow_contract(
-        Path(".github/workflows/summary_weekly.yml"),
-        _summary_weekly_workflow_lines(artifact_if="always()"),
+def test_writer_workflow_contract_accepts_runner_local_summary() -> None:
+    assert not validate_public_safe_workflow_contract(
+        Path("summary_weekly.yml"), _summary_weekly_workflow_lines()
     )
 
-    assert any("workflow_dispatch-only" in error for error in errors)
+
+WRITERS = ("monitor.yml", "summary_weekly.yml", "summary_monthly.yml")
 
 
-def test_writer_workflow_contract_accepts_manual_raw_artifact() -> None:
-    errors = validate_public_safe_workflow_contract(
-        Path(".github/workflows/summary_weekly.yml"),
-        _summary_weekly_workflow_lines(),
-    )
+def _writer(name: str) -> list[str]:
+    path = Path(__file__).resolve().parents[1] / ".github" / "workflows" / name
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert not validate_public_safe_workflow_contract(path, lines)
+    return lines
 
-    assert errors == []
+
+@pytest.mark.parametrize("name", WRITERS)
+def test_writer_requires_scheduled_trigger_in_correct_block(name: str) -> None:
+    lines = _writer(name)
+    start = lines.index("  schedule:")
+    missing = lines[:start] + lines[start + 2:]
+    wrong_time = lines.copy()
+    wrong_time[start + 1] = "    - cron: '0 0 * * *'"
+    wrong_block = missing + ["other:"] + lines[start:start + 2]
+    for modified in (missing, wrong_time, wrong_block):
+        errors = validate_public_safe_workflow_contract(Path(name), modified)
+        assert any("on.schedule" in error for error in errors)
+
+
+@pytest.mark.parametrize("name", WRITERS)
+def test_writer_requires_non_cancelling_concurrency(name: str) -> None:
+    lines = _writer(name)
+    field = "  cancel-in-progress: false"
+    for replacement in ("", "  cancel-in-progress: true", "  # cancel-in-progress: false"):
+        modified = [replacement if line == field else line for line in lines]
+        modified.extend(["unrelated:", field])
+        errors = validate_public_safe_workflow_contract(Path(name), modified)
+        assert any("cancel-in-progress" in error for error in errors)
+
+
+@pytest.mark.parametrize("name", WRITERS)
+def test_public_check_must_follow_last_pull_and_precede_git_add(name: str) -> None:
+    lines = _writer(name)
+    stage = next(i for i, line in enumerate(lines) if line.strip().startswith("git add "))
+    check = lines.pop(stage - 1)
+    for position in (stage - 2, stage):
+        modified = lines[:position] + [check] + lines[position:]
+        errors = validate_public_safe_workflow_contract(Path(name), modified)
+        assert any("checkpoint must validate public artifacts" in error for error in errors)
+
+
+@pytest.mark.parametrize("name", WRITERS)
+def test_writer_rejects_browser_install_step(name: str) -> None:
+    lines = _writer(name) + ["      - run: python -m playwright install --with-deps chromium"]
+    errors = validate_public_safe_workflow_contract(Path(name), lines)
+    assert any("install or cache a browser" in error for error in errors)
+
+
+@pytest.mark.parametrize("period", ("weekly", "monthly"))
+def test_summary_rejects_even_manual_raw_upload_and_ping(period: str) -> None:
+    name = f"summary_{period}.yml"
+    lines = _writer(name) + [
+        "      - name: Upload dataset",
+        "        if: github.event_name == 'workflow_dispatch'",
+        "        uses: actions/upload-artifact@v7",
+        "        with:",
+        f"          path: {period}_summary_raw.json",
+        f"      - run: python summarize.py --period {period} --ping-only",
+    ]
+    errors = validate_public_safe_workflow_contract(Path(name), lines)
+    assert any("runner-local" in error for error in errors)
+    assert any("webhook ping" in error for error in errors)
+
+
+def test_monitor_mentions_disabled_independent_of_diagnostic_override() -> None:
+    lines = _writer("monitor.yml")
+    lines[lines.index("  PING_CHANNEL: '0'")] = "  PING_CHANNEL: '1'"
+    errors = validate_public_safe_workflow_contract(Path("monitor.yml"), lines)
+    assert any("disable channel mentions globally" in error for error in errors)
+
+
+def test_missing_writer_file_fails_check(monkeypatch, tmp_path, capsys) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert main() == 1
+    output = capsys.readouterr().out
+    assert all(name in output for name in WRITERS)
 
 
 def test_manual_artifact_retention_is_fixed() -> None:
@@ -301,21 +368,6 @@ def test_monitor_diagnostic_must_disable_channel_mentions() -> None:
     errors = validate_public_safe_workflow_contract(Path(".github/workflows/monitor.yml"), lines)
 
     assert any("disable channel mentions" in error for error in errors)
-
-
-def test_summary_requires_manual_webhook_ping() -> None:
-    lines = [
-        line
-        for line in _summary_weekly_workflow_lines()
-        if "--ping-only" not in line and "Webhook疎通テスト" not in line
-    ]
-
-    errors = validate_public_safe_workflow_contract(
-        Path(".github/workflows/summary_weekly.yml"),
-        lines,
-    )
-
-    assert any("Slack webhook ping" in error for error in errors)
 
 
 def test_summary_collection_must_not_notify_directly() -> None:

@@ -42,7 +42,7 @@ env:
   TZ: Asia/Tokyo
   NOTIFY_MODE: 'newly'
   NOTIFY_FROM_TODAY: '1'
-  PING_CHANNEL: '1'
+  PING_CHANNEL: '0'
   COOLDOWN_MINUTES: '180'
   WARNING_THROTTLE_MINUTES: '180'
   BONUS_SINGLE_DELTA: '2'
@@ -89,28 +89,10 @@ jobs:
           restore-keys: |
             pip-${{ runner.os }}-
 
-      - name: Restore Playwright cache
-        uses: actions/cache@v5
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
-          restore-keys: |
-            playwright-${{ runner.os }}-
-
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-
-      - name: Install Playwright browsers (retry, best-effort)
-        continue-on-error: true
-        uses: nick-fields/retry@v4
-        with:
-          timeout_minutes: 10
-          max_attempts: 3
-          retry_on: error
-          retry_wait_seconds: 20
-          command: python -m playwright install --with-deps chromium
 
       - name: Run monitor (scheduled)
         id: monitor_scheduled
@@ -126,7 +108,9 @@ jobs:
         env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           ALLOW_FETCH_FAILURE: '0'
-        run: python watch_cheeks.py monitor --sanitized-output fetched_table_sanitized.html
+        run: |
+          python watch_cheeks.py monitor --sanitized-output fetched_table_sanitized.html
+          python scripts/ci/check_public_artifacts.py
 
       - name: Upload sanitized table
         if: github.event_name == 'workflow_dispatch' && !inputs.send_monitor_diagnostic && !inputs.external_trigger
@@ -177,10 +161,10 @@ jobs:
         env:
           WRITER_REF: ${{ github.ref_name }}
         run: |
-          python scripts/ci/check_public_artifacts.py
           git config user.email "github-actions@github.com"
           git config user.name "github-actions"
           git pull --rebase --autostash origin ${{ github.ref_name }}
+          python scripts/ci/check_public_artifacts.py
           git add monitor_state.json history_masked.json
           if git diff --cached --quiet; then
             echo "No changes to commit"

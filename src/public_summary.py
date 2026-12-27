@@ -14,7 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from zoneinfo import ZoneInfo
 
-from src.masking import DEFAULT_MASKING_CONFIG, CountBand, MaskingConfig, RatioBand, ratio_band_label
+from src.masking import DEFAULT_MASKING_CONFIG, MaskingConfig, ratio_band_label
 
 
 LOGGER = logging.getLogger(__name__)
@@ -31,7 +31,7 @@ class DailyRecord:
     single_female: int
     female: int
     total: int
-    ratio: float
+    ratio: Optional[float]
 
     @property
     def weekday(self) -> int:
@@ -47,6 +47,7 @@ class RawDataset:
     previous: List[DailyRecord]
     fetch_status: str = "ok"
     fetch_error: Optional[str] = None
+    source_grid: bool = False
 
 
 @dataclass(frozen=True)
@@ -64,7 +65,7 @@ class SummaryRecord:
     single_value: float
     female_value: float
     total_value: float
-    ratio_value: float
+    ratio_value: Optional[float]
     single_label: str
     female_label: str
     total_label: str
@@ -90,6 +91,7 @@ class SummaryContext:
     top_days: List[SummaryRecord]
     weekday_profile: Dict[int, Dict[str, str]]
     trend: Dict[str, str]
+    source_grid: bool = False
 
     @property
     def day_count(self) -> int:
@@ -179,7 +181,8 @@ def _record_from_dict(data: Dict[str, Any]) -> Optional[DailyRecord]:
     single, female, total = counts
     if not single <= female <= total:
         return None
-    ratio = female / total if total else 0.0
+    # Zero people is a valid observation for counts, but 0/0 has no ratio.
+    ratio = female / total if total else None
     return DailyRecord(
         business_day=business_day,
         single_female=single,
@@ -205,6 +208,7 @@ def raw_dataset_from_dict(raw: Dict[str, Any]) -> RawDataset:
         previous=[item for item in previous if item is not None],
         fetch_status=_fetch_status(raw.get("fetch_status")),
         fetch_error=str(raw.get("fetch_error") or "").strip() or None,
+        source_grid=raw.get("source_grid") is True,
     )
 
 
@@ -242,7 +246,10 @@ def _mask_labels_for_raw(record: DailyRecord, config: MaskingConfig) -> Dict[str
         "single": _bin_value(float(record.single_female), config.count_bands),
         "female": _bin_value(float(record.female), config.count_bands),
         "total": _bin_value(float(record.total), config.total_bands),
-        "ratio": _bin_ratio(record.ratio, config.ratio_bands),
+        "ratio": (
+            _bin_ratio(record.ratio, config.ratio_bands)
+            if record.total > 0 and record.ratio is not None else "-"
+        ),
     }
 
 
@@ -271,7 +278,7 @@ def _summary_record_from_raw(record: DailyRecord, config: MaskingConfig) -> Summ
         single_value=float(record.single_female),
         female_value=float(record.female),
         total_value=float(record.total),
-        ratio_value=float(record.ratio),
+        ratio_value=record.ratio if record.total > 0 else None,
         single_label=labels["single"],
         female_label=labels["female"],
         total_label=labels["total"],
@@ -376,10 +383,10 @@ def _safe_max(values: Sequence[float]) -> Optional[float]:
 
 def _label_stat_bundle(
     records: Sequence[SummaryRecord],
-    value_getter: Callable[[SummaryRecord], float],
+    value_getter: Callable[[SummaryRecord], Optional[float]],
     band_getter: Callable[[float], str],
 ) -> Dict[str, str]:
-    values = [value_getter(record) for record in records]
+    values = [value for record in records if (value := value_getter(record)) is not None]
     average = _safe_mean(values)
     median = _safe_median(values)
     maximum = _safe_max(values)
@@ -417,9 +424,9 @@ def _calc_stats(records: Sequence[SummaryRecord], config: MaskingConfig) -> Dict
 
 def _calc_top_days(records: Sequence[SummaryRecord], limit: int = 3) -> List[SummaryRecord]:
     ordered = sorted(
-        records,
+        (record for record in records if record.ratio_value is not None),
         key=lambda record: (
-            record.ratio_value,
+            record.ratio_value or 0.0,
             record.single_value,
             record.female_value,
             record.total_value,
@@ -428,6 +435,10 @@ def _calc_top_days(records: Sequence[SummaryRecord], limit: int = 3) -> List[Sum
         reverse=True,
     )
     return ordered[:limit]
+
+
+def _ratio_values(records: Sequence[SummaryRecord]) -> List[float]:
+    return [record.ratio_value for record in records if record.ratio_value is not None]
 
 
 def _calc_weekday_profile(
@@ -439,11 +450,12 @@ def _calc_weekday_profile(
         buckets.setdefault(record.weekday, []).append(record)
     profile: Dict[int, Dict[str, str]] = {}
     for weekday, items in buckets.items():
+        ratio = _safe_mean(_ratio_values(items))
         profile[weekday] = {
             "single": _bin_value(_safe_mean([item.single_value for item in items]) or 0, config.count_bands),
             "female": _bin_value(_safe_mean([item.female_value for item in items]) or 0, config.count_bands),
             "total": _bin_value(_safe_mean([item.total_value for item in items]) or 0, config.total_bands),
-            "ratio": _bin_ratio(_safe_mean([item.ratio_value for item in items]) or 0.0, config.ratio_bands),
+            "ratio": _bin_ratio(ratio, config.ratio_bands) if ratio is not None else "-",
         }
     return profile
 
@@ -468,8 +480,8 @@ def _calc_trend(
     previous_single = _safe_mean([record.single_value for record in previous])
     current_female = _safe_mean([record.female_value for record in current])
     previous_female = _safe_mean([record.female_value for record in previous])
-    current_ratio = _safe_mean([record.ratio_value for record in current])
-    previous_ratio = _safe_mean([record.ratio_value for record in previous])
+    current_ratio = _safe_mean(_ratio_values(current))
+    previous_ratio = _safe_mean(_ratio_values(previous))
     return {
         "single": _trend_direction(current_single, previous_single),
         "female": _trend_direction(current_female, previous_female),
@@ -500,7 +512,9 @@ def build_summary_context(
     current_days, previous_days = _target_days(logical_today, window_days)
     if not isinstance(history_meta, dict):
         history_meta = {}
-    history_days = history_meta.get("days", {})
+    # Monthly source grids and the older history use different counting rules.
+    # Missing dates must stay missing, even if the archive contains labels.
+    history_days = {} if dataset.source_grid else history_meta.get("days", {})
     if not isinstance(history_days, dict):
         history_days = {}
 
@@ -519,7 +533,12 @@ def build_summary_context(
     stats = _calc_stats(current_records, masking_config)
     top_days = _calc_top_days(current_records)
     weekday_profile = _calc_weekday_profile(current_records, masking_config)
-    trend = _calc_trend(current_records, previous_records)
+    # Comparing an exact daily ratio to a band midpoint can invent a trend.
+    # Compare only matching, complete windows of directly observed dates.
+    if all(w.raw_days == w.target_days for w in (coverage_current, coverage_previous)):
+        trend = _calc_trend(current_records, previous_records)
+    else:
+        trend = {metric: "unknown" for metric in ("single", "female", "ratio")}
     period_label = dataset.period_label or ("過去7日" if window_days == 7 else "過去30日")
 
     return SummaryContext(
@@ -535,6 +554,7 @@ def build_summary_context(
         top_days=top_days,
         weekday_profile=weekday_profile,
         trend=trend,
+        source_grid=dataset.source_grid,
     )
 
 
@@ -553,10 +573,11 @@ def _format_date_range(start: date, end: date) -> str:
 def _format_latest_field(latest: SummaryRecord) -> List[str]:
     latest_label = f"{latest.business_day.month:02d}/{latest.business_day.day:02d}({_weekday_label(latest.weekday)})"
     source_label = "今回の取得" if latest.source == "raw" else "保存履歴から補完"
+    ratio = latest.ratio_label if latest.ratio_value is not None else "不明"
     return [
         latest_label,
         f"単女{latest.single_label} 女{latest.female_label}/全{latest.total_label}",
-        f"比率{latest.ratio_label} ({source_label})",
+        f"比率{ratio} ({source_label})",
     ]
 
 
@@ -568,7 +589,8 @@ def _format_representation_field(stats: Dict[str, Dict[str, str]]) -> List[str]:
         metric_stats = stats.get(metric)
         if not isinstance(metric_stats, dict):
             return "-"
-        return _safe_display_text(metric_stats.get(key), fallback="-", max_length=80)
+        label = _safe_display_text(metric_stats.get(key), fallback="-", max_length=80)
+        return "不明" if metric == "ratio" and label == "-" else label
 
     return [
         f"平均帯域 単女{stat('single', 'average')} 女{stat('female', 'average')} 比率{stat('ratio', 'average')}",
@@ -583,7 +605,7 @@ def _format_day(record: SummaryRecord) -> str:
 
 def _format_top_days_section(top_days: Sequence[SummaryRecord]) -> List[str]:
     if not top_days:
-        return ["• 該当なし"]
+        return ["• 比率を計算できる日がありません。"]
     return [
         f"• {_format_day(record)} 単女{record.single_label} 女{record.female_label}/全{record.total_label} ({record.ratio_label})"
         for record in top_days
@@ -609,10 +631,13 @@ def _format_weekday_profile_line(weekday_profile: Dict[int, Dict[str, str]]) -> 
         profile = weekday_profile[weekday]
         if not isinstance(profile, dict):
             continue
+        ratio = _safe_display_text(profile.get("ratio"), max_length=80)
+        if ratio == "-":
+            ratio = "比率不明"
         parts.append(
             f"{_weekday_label(weekday)} 単{_safe_display_text(profile.get('single'), max_length=80)} "
             f"女{_safe_display_text(profile.get('female'), max_length=80)} "
-            f"({_safe_display_text(profile.get('ratio'), max_length=80)})"
+            f"({ratio})"
         )
     return "• 曜日: " + (" / ".join(parts) if parts else "データ不足")
 
@@ -620,17 +645,20 @@ def _format_weekday_profile_line(weekday_profile: Dict[int, Dict[str, str]]) -> 
 def _coverage_line(current: CoverageWindow, previous: CoverageWindow) -> str:
     def count(window: Any, name: str) -> int:
         try:
-            return max(0, int(getattr(window, name)))
+            return max(0, int(getattr(window, name, 0)))
         except (TypeError, ValueError):
             return 0
 
-    return (
-        "• データ充足: "
-        f"今回 {count(current, 'observed_days')}/{count(current, 'target_days')}日 "
-        f"（今回取得 {count(current, 'raw_days')}日・履歴補完 {count(current, 'masked_days')}日・未取得 {count(current, 'missing_days')}日） / "
-        f"前期 {count(previous, 'observed_days')}/{count(previous, 'target_days')}日 "
-        f"（未取得 {count(previous, 'missing_days')}日）"
-    )
+    def describe(label: str, window: CoverageWindow) -> str:
+        detail = []
+        if count(window, "masked_days"):
+            detail.append(f"履歴補完 {count(window, 'masked_days')}日")
+        if count(window, "missing_days"):
+            detail.append(f"未取得 {count(window, 'missing_days')}日")
+        suffix = f"（{'・'.join(detail)}）" if detail else ""
+        return f"{label} {count(window, 'observed_days')}/{count(window, 'target_days')}日{suffix}"
+
+    return f"• データ充足: {describe('今回', current)} / {describe('前期', previous)}"
 
 
 def _build_summary_actions_block() -> Dict[str, Any]:
@@ -681,17 +709,32 @@ def build_slack_payload(
     top_records = _summary_records(context.top_days) or _calc_top_days(current_records)
     top_lines = _format_top_days_section(top_records)
     trend = context.trend if isinstance(context.trend, dict) else {}
-    trend_line = (
-        "• 傾向: "
-        f"単女{_format_trend_value(trend.get('single', 'unknown'))} / "
-        f"女{_format_trend_value(trend.get('female', 'unknown'))} / "
-        f"比率{_format_trend_value(trend.get('ratio', 'unknown'))}"
-    )
+    if any(trend.get(key) not in ("up", "down", "flat") for key in ("single", "female")):
+        trend_line = "• 比較データ不足。両期間の全日分を取得できたときに傾向を表示します。"
+    else:
+        ratio_trend = trend.get("ratio", "unknown")
+        ratio_label = "不明" if ratio_trend == "unknown" else _format_trend_value(ratio_trend)
+        trend_line = (
+            "• 前期比: "
+            f"単女{_format_trend_value(trend['single'])} / "
+            f"女{_format_trend_value(trend['female'])} / "
+            f"比率{ratio_label}"
+        )
     weekday_line = _format_weekday_profile_line(context.weekday_profile)
     coverage_line = _coverage_line(context.coverage_current, context.coverage_previous)
+    ratio_days = len(_ratio_values(current_records))
+    previous_ratio_days = len(_ratio_values(_summary_records(context.previous)))
+    ratio_coverage = (
+        f"比率の有効日数　今回 {ratio_days}日 / 前期 {previous_ratio_days}日"
+        "（合計0人の日は比率の集計から除外）"
+    )
+    notes = []
+    if context.source_grid:
+        notes.append("掲示板の掲載内容から推計しました。「複数」は2人換算、複数のペアは2組換算です。来店実績は不明です。")
+    notes.append("人数・比率は範囲で示した概算です。未取得日は0人として集計しません。単女=単独女性、女=女性、全=合計。")
     context_elements = [
         {"type": "mrkdwn", "text": f"対象期間: {_format_date_range(context.period_start, context.period_end)}"},
-        {"type": "plain_text", "text": "人数・比率は帯域で表示する概算です。未取得日は0人として集計しません。単女=単独女性、女=女性、全=合計。"},
+        *({"type": "plain_text", "text": note} for note in notes),
     ]
 
     slack_blocks: List[Dict[str, Any]] = [
@@ -707,14 +750,14 @@ def build_slack_payload(
         {"type": "section", "text": {"type": "mrkdwn", "text": "*Top3 比率の高い観測日（概算）*\n" + "\n".join(top_lines)}},
         {"type": "section", "text": {"type": "mrkdwn", "text": trend_line}},
         {"type": "section", "text": {"type": "mrkdwn", "text": weekday_line}},
-        {"type": "section", "text": {"type": "mrkdwn", "text": coverage_line}},
+        {"type": "section", "text": {"type": "mrkdwn", "text": f"{coverage_line}\n• {ratio_coverage}"}},
         _build_summary_actions_block(),
     ]
 
     fallback_lines = [
         full_title,
         f"期間: {_format_date_range(context.period_start, context.period_end)}",
-        "public-safe approximation / 帯域に基づく概算。未取得日は0人として集計しません。",
+        *notes,
         "",
         "【最新観測】",
         *latest_lines,
@@ -728,13 +771,14 @@ def build_slack_payload(
         trend_line,
         weekday_line,
         coverage_line,
+        ratio_coverage,
     ]
     fallback_text = "\n".join(fallback_lines)
     step_sections = [
         ("最新観測", latest_lines),
         ("期間帯域", stats_lines),
         ("Top3", top_lines),
-        ("傾向・曜日・カバレッジ", [trend_line, weekday_line, coverage_line]),
+        ("傾向・曜日・カバレッジ", [trend_line, weekday_line, coverage_line, ratio_coverage]),
     ]
     return {"text": fallback_text, "blocks": slack_blocks, "unfurl_links": False, "unfurl_media": False}, fallback_text, step_sections
 
@@ -745,36 +789,28 @@ def build_placeholder_summary_payload(
     *,
     source_unavailable: bool = False,
 ) -> Tuple[Dict[str, Any], str, List[Tuple[str, List[str]]]]:
-    title = _safe_display_text(title, fallback="Cheekschecker Summary", max_length=150)
-    message = _safe_display_text(message, fallback="No data for this period / 集計対象なし")
-    state_label = "未取得" if source_unavailable else "観測なし"
-    explanation = "取得に失敗したため、現在の状況は不明です。0人や条件未達を示すものではありません。" if source_unavailable else "集計できる観測データがありません。0人や条件未達を示すものではありません。"
-    fallback = f"{title} {message}\n{explanation}".strip()
-    sections = [
-        ("最新観測", [state_label]),
-        ("期間帯域", [state_label]),
-        ("Top3/傾向/カバレッジ", [message, explanation]),
-    ]
+    title = _safe_display_text(title, fallback="Cheekschecker Summary", max_length=145)
+    if source_unavailable:
+        # Do not forward transport details or URLs from the raw failure marker.
+        state_label = "未取得"
+        message = "外部サイト取得失敗"
+    else:
+        state_label = "観測なし"
+        message = _safe_display_text(message, fallback="集計対象なし")
+        if message == "No data for this period / 集計対象なし":
+            message = "集計対象なし"
+    explanation = "0人や条件未達を示すものではありません。最新状況はカレンダーで確認してください。"
+    heading = f"{title}｜{state_label}"
+    fallback = f"{heading}\n{message}。{explanation}"
+    sections = [("最新観測", [state_label, message, explanation])]
     blocks = [
-        {"type": "header", "text": {"type": "plain_text", "text": title, "emoji": False}},
-        {
-            "type": "context",
-            "elements": [
-                {"type": "plain_text", "text": explanation},
-                {"type": "mrkdwn", "text": message},
-            ],
-        },
-        {
-            "type": "section",
-            "fields": [
-                {"type": "mrkdwn", "text": f"*最新観測*\n{state_label}"},
-                {"type": "mrkdwn", "text": f"*期間帯域*\n{state_label}"},
-            ],
-        },
-        {"type": "section", "text": {"type": "mrkdwn", "text": "*Top3 / 傾向 / カバレッジ*\n" + message}},
+        {"type": "header", "text": {"type": "plain_text", "text": heading, "emoji": False}},
+        {"type": "section", "text": {"type": "plain_text", "text": f"{message}。{explanation}"}},
         _build_summary_actions_block(),
     ]
-    return {"text": fallback, "blocks": blocks}, fallback, sections
+    return {
+        "text": fallback, "blocks": blocks, "unfurl_links": False, "unfurl_media": False,
+    }, fallback, sections
 
 
 def build_masked_summary(

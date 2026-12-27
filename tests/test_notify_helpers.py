@@ -91,11 +91,11 @@ def test_process_single_entry_creates_state():
     )
 
     assert action == "initial"
-    assert stage == "initial"
+    assert stage == "bonus"
     assert last_notified == 1000
     assert "counts" not in state_entry
     assert state_entry["met"] is True
-    assert state_entry["stage"] == "initial"
+    assert state_entry["stage"] == "bonus"
 
 
 def test_categorize_notifications_adds_to_newly_met():

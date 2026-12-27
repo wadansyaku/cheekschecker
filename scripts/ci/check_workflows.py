@@ -21,12 +21,12 @@ MANUAL_DIAGNOSTIC_ARTIFACTS = {
         "masked-history": "history_masked.json",
         "monitor-state": "monitor_state.json",
     },
-    "summary_weekly.yml": {
-        "weekly-summary-raw": "weekly_summary_raw.json",
-    },
-    "summary_monthly.yml": {
-        "monthly-summary-raw": "monthly_summary_raw.json",
-    },
+}
+
+WRITER_CRONS = {
+    "monitor.yml": "5/10 * * * *",
+    "summary_weekly.yml": "17 1 * * MON",
+    "summary_monthly.yml": "23 2 1 * *",
 }
 
 WORKFLOW_NOTIFY_FAILURE_NEEDS = {
@@ -134,6 +134,49 @@ def validate_retry_timeout(path: Path, lines: list[str]) -> list[str]:
 
 def _contains_line(lines: list[str], needle: str) -> bool:
     return any(needle in line for line in lines)
+
+
+def _mapping_body(lines: list[str], key: str) -> list[str]:
+    """Read a single block in the repository's two-space YAML style before pip install."""
+    headers = [i for i, line in enumerate(lines) if line.startswith(f"{key}:")]
+    if len(headers) != 1 or lines[headers[0]] != f"{key}:":
+        return []
+    body = []
+    for line in lines[headers[0] + 1:]:
+        if not line.startswith("  "):
+            break
+        body.append(line[2:])
+    return body
+
+
+def _validate_writer_configuration(path: Path, lines: list[str]) -> list[str]:
+    # Exact nested fields ensure that examples in comments, scripts or unrelated
+    # jobs cannot satisfy the trigger and concurrency checks.
+    clean = [line.rstrip() for line in lines if line.strip() and not line.lstrip().startswith("#")]
+    errors = []
+    events = _mapping_body(clean, "on")
+    expected_cron = WRITER_CRONS[path.name]
+    if _mapping_body(events, "schedule") != [f"- cron: '{expected_cron}'"]:
+        errors.append(f"{path} on.schedule must contain exactly the UTC cron '{expected_cron}'")
+    if events.count("workflow_dispatch:") != 1:
+        errors.append(f"{path} on.workflow_dispatch must support manual runs")
+    concurrency = _mapping_body(clean, "concurrency")
+    if sorted(concurrency) != ["cancel-in-progress: false", "group: public-safe-state-writer"]:
+        errors.append(f"{path} must use public-safe-state-writer concurrency with cancel-in-progress: false")
+    if path.name == "monitor.yml":
+        ping = "PING_CHANNEL: '0'"
+        if ping not in _mapping_body(clean, "env") or any(
+            line.strip() != ping for line in clean if line.lstrip().startswith("PING_CHANNEL:")
+        ):
+            errors.append(f"{path} monitor must disable channel mentions globally and on all steps")
+    if any("playwright install" in line or "ms-playwright" in line for line in clean):
+        errors.append(f"{path} direct HTTP collection must not install or cache a browser")
+    if path.name in SUMMARY_CONTRACTS:
+        if any("actions/upload-artifact" in line for line in clean):
+            errors.append(f"{path} summary datasets must remain runner-local without artifact uploads")
+        if any("--ping-only" in line for line in clean):
+            errors.append(f"{path} summary must not send a separate Slack webhook ping")
+    return errors
 
 
 def _uses_javascript_action(lines: list[str]) -> bool:
@@ -258,11 +301,9 @@ def _validate_manual_artifact_contract(
             continue
 
         start, block = found
-        expected_if = "if: github.event_name == 'workflow_dispatch'"
-        if path.name == "monitor.yml":
-            expected_if = (
-                "if: github.event_name == 'workflow_dispatch' && !inputs.send_monitor_diagnostic && !inputs.external_trigger"
-            )
+        expected_if = (
+            "if: github.event_name == 'workflow_dispatch' && !inputs.send_monitor_diagnostic && !inputs.external_trigger"
+        )
         if not _step_has_line(block, expected_if):
             errors.append(
                 f"{path}:{start} artifact {artifact_name} must be workflow_dispatch-only"
@@ -342,9 +383,6 @@ def _validate_allow_fetch_failure_contract(
             found = _find_step_block(blocks, name)
             if found is None or not _step_has_line(found[1], f"id: {step_id}"):
                 errors.append(f"{path} {name} must expose its outcome for checkpointing")
-        commit = _find_step_block(blocks, "Commit public-safe monitor artifacts")
-        if commit is None or not _step_has_line(commit[1], "python scripts/ci/check_public_artifacts.py"):
-            errors.append(f"{path} monitor checkpoint must validate public artifacts before commit")
     elif path.name in {"summary_weekly.yml", "summary_monthly.yml"}:
         collect = _find_step_block(blocks, "Collect ")
         expected = "ALLOW_FETCH_FAILURE: ${{ github.event_name == 'schedule' && '1' || '0' }}"
@@ -408,18 +446,6 @@ def _validate_summary_contract(
     period = contract["period"]
     days = contract["days"]
     raw_output = contract["raw_output"]
-
-    ping = _find_step_block(blocks, "--ping-only")
-    if ping is None:
-        errors.append(f"{path} manual summary workflow must include a Slack webhook ping")
-    else:
-        start, block = ping
-        if not _step_has_line(block, "if: github.event_name == 'workflow_dispatch'"):
-            errors.append(f"{path}:{start} summary Slack ping must be workflow_dispatch-only")
-        if not _step_has_line(block, "SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}"):
-            errors.append(f"{path}:{start} summary Slack ping must use SLACK_WEBHOOK_URL secret")
-        if not _step_has_line(block, f"run: python summarize.py --period {period} --ping-only"):
-            errors.append(f"{path}:{start} summary Slack ping must use period {period}")
 
     collect = _find_step_block(blocks, f"Collect {period} dataset")
     if collect is None:
@@ -549,7 +575,7 @@ def validate_public_safe_workflow_contract(path: Path, lines: list[str]) -> list
     errors: list[str] = []
     text = "\n".join(lines)
     path_name = path.name
-    is_writer = path_name in {"monitor.yml", "summary_weekly.yml", "summary_monthly.yml"}
+    is_writer = path_name in WRITER_CRONS
     blocks = _workflow_step_blocks(lines)
 
     if _uses_javascript_action(lines) and not _contains_line(lines, NODE24_OPT_IN):
@@ -563,8 +589,7 @@ def validate_public_safe_workflow_contract(path: Path, lines: list[str]) -> list
         errors.append(f"{path} must not ignore git push failures")
 
     if is_writer:
-        if not _contains_line(lines, "group: public-safe-state-writer"):
-            errors.append(f"{path} must use public-safe-state-writer concurrency group")
+        errors.extend(_validate_writer_configuration(path, lines))
         if not _contains_line(lines, "contents: write"):
             errors.append(f"{path} writer job must declare contents: write")
         if not _contains_line(lines, "git pull --rebase --autostash"):
@@ -576,14 +601,25 @@ def validate_public_safe_workflow_contract(path: Path, lines: list[str]) -> list
         if path_name == "monitor.yml" and not _contains_line(lines, "WARNING_THROTTLE_MINUTES: '180'"):
             errors.append(f"{path} scheduled monitor must define WARNING_THROTTLE_MINUTES: '180'")
         expected_add = WRITER_COMMIT_TARGETS[path_name]
-        if not _contains_line(lines, expected_add):
-            errors.append(f"{path} writer workflow must commit exactly: {expected_add}")
         commit = _find_step_block(blocks, "Commit public-safe")
         if commit is None or not _step_has_line(commit[1], "WRITER_REF: ${{ github.ref_name }}"):
             errors.append(f"{path} writer workflow must push to the current ref through WRITER_REF")
         push_command = 'python scripts/ci/push_with_retry.py "$WRITER_REF"'
         if commit is None or not _step_has_line(commit[1], push_command):
             errors.append(f"{path} writer workflow must use the bounded push retry helper")
+        if commit is not None:
+            commands = [line.strip() for line in commit[1] if line.strip()]
+            if [cmd for cmd in commands if cmd.startswith("git add ")] != [expected_add]:
+                errors.append(f"{path} writer workflow must commit exactly: {expected_add}")
+            elif push_command in commands:
+                stage = commands.index(expected_add)
+                sync = [i for i, cmd in enumerate(commands) if cmd.startswith("git pull --rebase --autostash ")]
+                if (
+                    not sync
+                    or not (sync[-1] < stage < commands.index(push_command))
+                    or commands[stage - 1] != "python scripts/ci/check_public_artifacts.py"
+                ):
+                    errors.append(f"{path} checkpoint must validate public artifacts after final sync before staging")
         errors.extend(_validate_monitor_dispatch_input_contract(path, lines))
         errors.extend(_validate_manual_artifact_contract(path, blocks))
         errors.extend(_validate_monitor_diagnostic_only_contract(path, blocks))
@@ -601,11 +637,8 @@ def main() -> int:
     workflow_paths = sorted(
         list(workflow_dir.glob("*.yml")) + list(workflow_dir.glob("*.yaml"))
     )
-    if not workflow_paths:
-        print("No workflow files found under .github/workflows")
-        return 0
-
-    errors: list[str] = []
+    missing = set(WRITER_CRONS) - {path.name for path in workflow_paths}
+    errors = [f"Missing required writer workflow: {name}" for name in sorted(missing)]
     for path in workflow_paths:
         text = path.read_text(encoding="utf-8")
         bidi_hits = contains_bidi_controls(text)

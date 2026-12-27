@@ -177,5 +177,5 @@ def test_summary_delivery_failure_is_not_success(monkeypatch):
         raise requests.Timeout("timeout")
 
     monkeypatch.setattr("src.notifications.requests.post", fail_post)
-    with pytest.raises(RuntimeError, match="notifications failed"):
+    with pytest.raises(RuntimeError, match="Slack block notification failed"):
         summarize.handle_no_data("週次サマリー", "https://hooks.slack.test/services/example", "Summary")

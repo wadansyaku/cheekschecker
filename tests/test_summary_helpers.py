@@ -21,7 +21,7 @@ def test_build_placeholder_summary_payload() -> None:
     assert "blocks" in payload
     assert "Cheekschecker 週次サマリー" in fallback
     assert sections[0][0] == "最新観測"
-    assert "0人や条件未達を示すものではありません" in payload["blocks"][1]["elements"][0]["text"]
+    assert "0人や条件未達を示すものではありません" in payload["blocks"][1]["text"]["text"]
 
 
 def test_build_slack_payload_includes_coverage_line() -> None:
@@ -217,7 +217,7 @@ def test_build_slack_payload_tolerates_partial_context_fields() -> None:
 
     assert payload["text"] == fallback
     assert "単女-" in fallback
-    assert "単女比較データ不足 / 女比較データ不足 / 比率比較データ不足" in fallback
+    assert fallback.count("比較データ不足") == 1
     assert any(section[0] == "傾向・曜日・カバレッジ" for section in sections)
 
 
@@ -254,3 +254,27 @@ def test_summary_actions_prioritize_calendar_and_explain_abbreviations(monkeypat
     assert actions[0]["style"] == "primary"
     assert actions[0]["url"] == "https://example.com/calendar"
     assert len(actions) == 3
+
+
+def test_source_grid_requires_explicit_boolean_true() -> None:
+    for value in (None, 0, 1, "true", "false", False):
+        assert raw_dataset_from_dict({"source_grid": value}).source_grid is False
+    assert raw_dataset_from_dict({"source_grid": True}).source_grid is True
+
+
+def test_unavailable_summary_has_one_explanation_without_raw_transport_details():
+    payload, fallback, sections = build_placeholder_summary_payload(
+        "Cheekschecker 週次サマリー",
+        "source unavailable / 外部サイト取得失敗 (timeout at https://example.invalid/private)",
+        source_unavailable=True,
+    )
+    assert payload["text"] == fallback
+    assert len(payload["blocks"]) == 3
+    assert payload["blocks"][-1]["type"] == "actions"
+    for surface in (fallback, str(payload["blocks"]), str(sections)):
+        assert surface.count("外部サイト取得失敗") == 1
+        assert surface.count("未取得") == 1
+        assert "0人や条件未達" in surface
+        assert "timeout" not in surface
+        assert "example.invalid/private" not in surface
+        assert "Top3" not in surface

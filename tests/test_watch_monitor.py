@@ -58,7 +58,7 @@ def test_monitor_writes_nested_sanitized_output(monkeypatch: pytest.MonkeyPatch,
         "watch_cheeks.should_skip_by_http_headers", lambda settings, state: (header_skip, {})
     )
     monkeypatch.setattr(
-        "watch_cheeks.parse_day_entries", lambda html, settings, reference_date: [watch_cheeks._build_monitor_diagnostic_entry(reference_date)]
+        "watch_cheeks.parse_day_entries", lambda html, settings, reference_date: [watch_cheeks._build_monitor_diagnostic_entry(reference_date + timedelta(days=i)) for i in (0, 1)]
     )
     monkeypatch.setattr("watch_cheeks.log_parsing_snapshot", lambda entries, logical_today: None)
     monkeypatch.setattr(
@@ -92,7 +92,7 @@ def test_monitor_persists_etag_and_skips_second_run(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr("watch_cheeks.MONITOR_STATE_PATH", monitor_state_path)
     monkeypatch.setattr("watch_cheeks.check_robots_allow", lambda settings: True)
     monkeypatch.setattr("watch_cheeks.fetch_calendar_html", fake_fetch_calendar_html)
-    monkeypatch.setattr("watch_cheeks.parse_day_entries", lambda html, settings, reference_date: [watch_cheeks._build_monitor_diagnostic_entry(reference_date)])
+    monkeypatch.setattr("watch_cheeks.parse_day_entries", lambda html, settings, reference_date: [watch_cheeks._build_monitor_diagnostic_entry(reference_date + timedelta(days=i)) for i in (0, 1)])
     monkeypatch.setattr("watch_cheeks.log_parsing_snapshot", lambda entries, logical_today: None)
     monkeypatch.setattr(
         "watch_cheeks.process_notifications",
@@ -335,7 +335,7 @@ def test_process_notifications_recovers_from_malformed_days_state(
     )
 
     saved_entry = result["days"][logical_today.isoformat()]
-    assert saved_entry["stage"] == "initial"
+    assert saved_entry["stage"] == "bonus"
     assert saved_entry["met"] is True
     assert len(events["notify"]) == 1
 
@@ -467,7 +467,7 @@ def test_process_notifications_recovers_from_unknown_stage(
     )
 
     saved_entry = result["days"][logical_today.isoformat()]
-    assert saved_entry["stage"] == "initial"
+    assert saved_entry["stage"] == "bonus"
     assert "初回" in events["notify"][0]["text"]
 
 
@@ -733,7 +733,7 @@ def _prepare_outage_recovery(monkeypatch, tmp_path, *, warning_delivered=True, m
     monkeypatch.setattr(watch_cheeks, "check_robots_allow", lambda settings: True)
     monkeypatch.setattr(watch_cheeks, "should_skip_by_http_headers", lambda settings, state: (False, {}))
     monkeypatch.setattr(watch_cheeks, "fetch_calendar_html", fetch)
-    monkeypatch.setattr(watch_cheeks, "parse_day_entries", lambda *args, **kwargs: [entry])
+    monkeypatch.setattr(watch_cheeks, "parse_day_entries", lambda *args, **kwargs: [entry, replace(entry, business_day=today + timedelta(days=1), meets=False)])
     monkeypatch.setattr(watch_cheeks, "update_masked_history", lambda *args, **kwargs: None)
     return settings, today
 

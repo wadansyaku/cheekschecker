@@ -1,61 +1,63 @@
-# Current Architecture
+# Cheekschecker の処理と保存の仕様
 
-この文書は 2026-10-15 時点の Cheekschecker のローカル実装契約をまとめたものです。本番反映・実Slackでの受信確認は別の検証です。
+操作例は [README.md](README.md) にあります。この文書では既定の月別カレンダーと、旧形式を使う場合の差を区別します。
 
-## 2026-10-15 の更新
-- 成功した更新確認は `last_checked_at`、本文の取得・解析は `last_fetched_at` で区別します。独立起動の `last_external_tick` は処理済みイベントの公開時刻マーカーです。旧stateはNoneとして読み込めます。
-- masked historyを通知より先に保存し、monitorの後続失敗でも公開データ検査後にcheckpointをcommitします。診断・実行前の失敗・キャンセルは対象外です。GitHubへの最終push失敗やSlack応答喪失のexactly-once保証は残りません。
-- `scheduler/worker.mjs` は独立した定期起動用の未設置Workerです。認証は対象repo限定のActions操作とContents読取だけを要求し、Slack Webhookを複製しません。既存GitHub cronも維持します。
-- 通常通知とsummary通知は送信失敗を実行失敗として伝えます。通常通知のstateは送信受付後に保存し、失敗時に入力stateを変更しません。Slack受付・Git保存・pushは独立した処理なので、受付後の保存失敗やpush失敗で重複する可能性は残ります。
-- 取得失敗の事実と警告の送信済み日時を区別します。警告送信失敗時やmanualのfail-fastでもローカルに取得失敗回数を残し、警告送信済み日時は進めません。monitorの実行後の失敗はcheckpointの保存対象です。ローカル保存・検査・最終pushの失敗やキャンセルの場合はリモート永続化を保証しません。summary workflowの失敗時保存は別の境界です。
-- HEAD skipではETagを優先し、営業日変更・失敗からの復旧時は再取得します。validatorと取得成功時刻は解析成功後に確定します。解析できない空ページはsource-unavailable扱いです。
-- 公開保存のmaskラベルは既定の既知ラベルに限定します。top_daysの日付表示と曜日キーも既知形式だけを許可し、任意文字列による生値・名前の混入を防ぎます。
-- summary入力の欠測・非数・負数・人数の矛盾を観測0として扱いません。通常通知とsummaryの比率帯域は共有関数で下限閾値に従って分類します。
-- Slackでは初回/新規の重複掲載を避け、営業日・確認時刻・未取得・比較データ不足を明示します。`scripts/preview_notifications.py` は架空データの近似プレビュー専用です。
-- failure notification jobは専用script実行前に同じjob内でcheckoutします。この順序をworkflow checkerで検査します。
-- 取得失敗警告を送信済みの場合だけ、次の取得・解析成功時にメンションなしの復旧通知を一度送ります。通常通知の受付・保存後に復旧通知を送り、復旧だけの送信失敗はwarningをpendingに保ってStep Summaryへ明示します。workflowのstate commitへ進み、次回再試行します。取得予定のcron間隔は実際の観測間隔の保証ではありません。
-- 正式Webhookの全状態診断は `monitor-diagnostic --scenario all` で行います。通常通知・週次のデータ不足・取得失敗・観測なし・監視復旧の5状態を実装と同じbuilderで生成し、実予約取得・state更新は行いません。
+## 取得と検証
 
-## Public-safe contract
-- 公開リポジトリに永続化するのは `monitor_state.json`、`history_masked.json`、`summary_masked.json` のみです。
-- `monitor_state.json` は public-safe operational state です。`generated_at`、`etag`、`last_modified`、`last_fetched_at`、`warning_throttle`、`days` だけを保持します。
-- `monitor_state.json.days[YYYY-MM-DD]` に保存するのは `met`、`stage`、`last_notified_at` のみです。人数、比率、性別ごとの raw counts は保存しません。
-- `monitor_state.json.warning_throttle` に保存するのは warning 種別ごとの `last_seen_at`、`last_warned_at`、`consecutive_runs`、`suppressed_runs`、`last_category` のみです。例外メッセージ、URL detail、HTTP body、stack trace は保存しません。
-- `history_masked.json` と `summary_masked.json` は公開安全な帯域化データだけを保持します。
-- `history_masked.json` / `summary_masked.json` の保存境界では public-safe schema sanitizer を通し、raw-like な数値値、未知の日付キー、余計な top-level debug key は保存しません。
+1. `watch_cheeks.py` が日本時間の曜日別締め時刻から営業日を判定します。`ROBOTS_ENFORCE=1` の場合、親ページとカレンダーのパスについて robots.txt を確認します。404・410 は規則なしとし、明示的な拒否、その他の非200応答や通信失敗では取得を見送ります。監視は判定を進めず、集計は取得不能を記録します。
+2. `src/calendar_source.py` は親ページの所定の iframe を確認し、必要な年月だけを同じサイトから `requests` で読み取ります。カレンダーの終端がなく、取得途中で切れた応答は受理しません。個別投稿・フォームは解析対象から外し、投稿先へのリンクはたどりません。親ページの ETag だけで iframe の更新有無を判断しません。
+3. `src/calendar_grid.py` は要求した年月、曜日の順序、各日付の位置、空欄、掲載区分と記号を検証します。月の重複、未知の区分、区分と記号の矛盾などがあれば一括で判定を保留します。推測で別の月に読み替えません。
+4. 取得完了時刻に営業日を再計算し、監視では当日と翌日、集計では当期と前期の全日分がそろっていることを確認します。日付が重複した入力も拒否します。`monitor-probe` は robots.txt を必ず確認し、2回の取得と検証で同じ営業日が得られた場合に対象日を表示します。Slack や保存状態は変更しません。
 
-## Scheduled monitor
-- GitHub Actions の scheduled `monitor` は `NOTIFY_MODE=newly` を正式仕様とします。
-- `changed` 通知は公開 workflow の継続状態だけでは正確に保証できないため、public-safe scheduled mode の保証対象から外します。
-- `monitor` は `monitor_state.json` と `history_masked.json` を更新し、同一 writer transaction で commit / push します。
-- upstream の一時的な接続失敗は scheduled run では warning skip として扱い、job failure にはしません。manual dispatch は fail-fast のまま維持します。
-- ETag / Last-Modified が同一でも `last_fetched_at` が古い、または未記録の場合は再取得します。`HEAD_SKIP_MAX_AGE_MINUTES=0` で HEAD skip を無効化できます。
-- scheduled monitor の fetch failure Slack warning は raw exception を繰り返さず、原因カテゴリ、連続失敗回数、前回成功、抑制回数、詳細リンクを主情報にします。`WARNING_THROTTLE_MINUTES` により初回と throttle 経過後だけ Slack に出し、抑制中も GitHub Step Summary と `monitor_state.json.warning_throttle` で観測可能にします。
-- monitor の Slack payload は実通知として詳細を保持しますが、GitHub Step Summary は public-safe band 表現に丸め、raw counts を公開面へ残しません。
-- Slack の `@channel` は基準達成の stage notification に限定します。人数更新、fetch warning、diagnostic payload はチャンネルメンションを含めません。
+既定の取得処理にはブラウザが不要です。旧形式の別ページでは Playwright と HTTP 取得の互換経路が残ります。旧形式の HEAD による省略は、同一営業日・取得成功からの経過時間・失敗記録の有無を確認し、ETag が両方にあれば Last-Modified より優先します。
 
-## Public-safe summary
-- `watch_cheeks.py summary` は raw dataset を採取しつつ、public-safe な履歴更新を行う収集フェーズです。
-- `summarize.py` は `current run` の raw dataset と `history_masked.json` を入力として、public-safe approximation の summary を生成します。
-- Slack summary payload は `src/public_summary.py` で組み立てます。`watch_cheeks.py` 側の旧 exact summary payload 経路は持ちません。
-- 長期の exact reconstruction は行いません。過去日の評価は masked bands を元にした近似です。
-- `summary_masked.json` は `weekly` / `monthly` キーを維持しつつ、`mode: "public-safe"`、`status`、`coverage` metadata を持ちます。取得元が利用できない run は stale な `ok` を残さず `source-unavailable` に更新します。
+## 日ごとの集計と通知
 
-## Domain and parser modules
-- `src/domain.py` は `DailyEntry`、JST、曜日定義の共有型を持ちます。
-- `src/calendar_parser.py` は calendar HTML の抽出、日付推定、参加者集計、基準評価を担当します。`watch_cheeks.py` は互換 wrapper と orchestration に寄せます。
-- `src/notification_state.py` は monitor 通知の stage transition rules を担当します。
-- masking config は `src/masking.py` で読み込み、危険な custom band / threshold を warning で観測します。
+日付と区分の中で表示名を正規化して重複をまとめます。名前のない投稿は別々に数えます。複数の表示は2人、複数ペアは2組に換算します。人数・比率は掲載上の推計で、参加者の同一性や来店の有無を確定できません。表示名とリンクは日ごとの計算にだけ使用します。
 
-## Workflow discipline
-- `monitor.yml`、`summary_weekly.yml`、`summary_monthly.yml` の writer workflow は同一 `concurrency` group を使います。
-- writer job の手順は `checkout -> git pull --rebase --autostash -> 実行 -> git add -> commit if changed -> git push` に統一します。
-- `git push || true` は使いません。push failure は job failure として扱い、failure notifier を確実に発火させます。
-- `contents: write` は writer job のみに付与し、failure 通知 job には付与しません。
-- manual dispatch の短期診断 artifact は `sanitized-table`、`masked-history`、`monitor-state`、`weekly-summary-raw`、`monthly-summary-raw` のみです。いずれも `workflow_dispatch` 限定、`retention-days: 3` です。
-- summary raw dataset artifact は exact 値を含むため、scheduled run ではアップロードしません。manual dispatch の短期診断 artifact としてのみ保持します。
-- workflow 契約は `scripts/ci/check_workflows.py` で検査し、retry timeout、writer concurrency、push failure 無視禁止、manual artifact の条件・保持期間、`ALLOW_FETCH_FAILURE` の schedule/manual 分岐、writer commit 対象、`TZ=Asia/Tokyo`、`ROBOTS_ENFORCE=1`、monitor の `WARNING_THROTTLE_MINUTES=180` を固定します。
-- Slack 送信と GitHub Step Summary 追記は `src/notifications.py` の共通 helper を使います。monitor は fallback 再送なし、summary CLI は fallback text 再送ありに分けます。summary の manual `--ping-only` は strict 送信で、Webhook 未設定や送信失敗を成功扱いにしません。
-- workflow failure 通知は writer state とは別経路ですが、`scripts/ci/build_slack_failure_payload.py` で payload を生成し、workflow 内 inline Python / inline JSON に戻さない契約にします。failure notification job は `contents: read`、`timeout-minutes: 3`、対象 job への `needs`、`if: failure()`、Slack post 失敗時 fail-fast を必須とします。
-- `monitor.yml` の `send_monitor_diagnostic=true` は diagnostic-only です。通常 monitor、manual artifact upload、public-safe commit は同じ workflow_dispatch 内で走らせず、実予約データではない synthetic Slack payload の疎通だけを検証します。実予約通知と誤読されないよう、diagnostic ではメンションを強制無効化します。
-- quality gate は `scripts/ci/check_workflows.py`、`scripts/ci/check_public_artifacts.py`、`mypy`、source-only coverage 付き pytest で構成します。coverage 対象に tests を混ぜず、tracked public artifact に raw key や secret-looking text が戻る退行を local / CI の両方で検出します。
+`src/notification_state.py` は営業日ごとに、直近の判定 `met`、通知済みの最高段階 `stage`、受付時刻 `last_notified_at` を扱います。
+
+| 直前の状態と観測 | 動作 |
+| --- | --- |
+| 未通知から達成 | 初回を1回送信。追加条件も満たす場合は `bonus` まで通知済みとする |
+| `initial` から追加条件を達成 | 追加通知を1回送信し、`bonus` に進む |
+| 達成が継続、または未達が1回だけ | 通知段階を維持 |
+| 未達が2回以上連続し、前回の受付から待ち時間も経過 | 段階を `none` に戻し、次の達成を通知可能にする |
+| 取得・検証が失敗 | 達成・未達の判定を変更しない |
+
+定期監視は `NOTIFY_MODE=newly` と `PING_CHANNEL=0` を使います。人数の生値を毎回保存しないため、`changed` モードの継続比較は保証しません。
+
+## 取得失敗と復旧
+
+- 定期・独立起動では取得エラーと形式エラーを記録し、警告の有無を判定します。通常の手動監視では取得エラーを実行失敗として扱います。失敗した回を確認成功時刻に反映しません。
+- 新方式では初回の警告後、同一障害の再通知は日本時間の翌日以降、9時以上21時未満、前回の警告から3時間以上の条件をすべて満たす場合に限ります。定期設定では1日最大1回です。失敗の観測時刻と、警告が受け付けられた時刻を分けて記録します。
+- 警告送信済みの場合に限り、新方式では同じ実行内でもう一度、必要な全ページを取得します。2回とも検証を通り、営業日が一致すれば2回目の観測を採用します。掲載人数の完全一致は求めません。途中の失敗や営業日切替では復旧を保留します。
+- 通常通知を処理してから復旧を知らせます。復旧通知だけが失敗したときは通常通知の受付記録を残し、警告を保留したまま次回に再試行します。通知先への送信自体に失敗した警告について、復旧だけを新規に送ることはありません。
+
+## 週次・月次
+
+`watch_cheeks.py summary` は当日を含む直近7日または30日と、直前の同じ長さの期間を取得します。`--raw-output` または `--no-notify` で収集中の送信を抑止します。週次・月次のワークフローは両方を指定します。
+
+`src/public_summary.py` は `source_grid=true` の入力では、今回直接取得した日別集計だけを使います。以前の数え方による履歴を混ぜません。旧形式では対応する範囲ラベルの履歴で補完できます。どちらの形式でも、誤った人数や欠測は0人として扱わず、両期間とも全日分を直接取得できた場合だけ傾向を比較します。
+
+`summarize.py --no-notify` で公開用の集計を生成し、公開データの保存に成功した後で `--notify-only` により本投稿します。詳しい入力ファイルは実行中だけ使い、手動起動でもアップロードや事前の疎通投稿を行いません。
+
+## 永続化と障害の境界
+
+| ファイル | 記録する内容 |
+| --- | --- |
+| `monitor_state.json` | 日ごとの通知状態、生成時刻、`last_checked_at` と `last_fetched_at`、`last_external_tick`、警告の時刻・回数・分類、旧形式の更新確認用ヘッダー |
+| `history_masked.json` | 営業日ごとに範囲へ丸めた観測。監視・集計ともに更新は当日分のみ |
+| `summary_masked.json` | 週次・月次別の期間、状態、観測日数・欠測日数、範囲表示の統計と傾向 |
+
+`src/public_state.py` が公開保存用の形式に整えます。監視は通知前に当日履歴を書き、Slack 受付後に通知段階を保存します。通常の手動監視では公開 JSON を検査してから、履歴・監視状態・カレンダーの形式だけを示す定型 HTML を短期保存します。診断と独立起動はこれらをアップロードしません。
+
+`src/notifications.py` は通常監視で即時の代替送信を行いません。サマリーで代替テキストを使用する場合も、タイムアウトや接続断で Slack の受付可否が不明なら直後の再送を控えます。Slack 受付・ファイル保存・Git への反映は別々の操作です。応答の喪失や保存失敗後に再実行すると、同じ通知が重複する可能性があります。
+
+## 起動と検査
+
+3本の書き込みワークフローは同じ `public-safe-state-writer` グループを使い、`cancel-in-progress: false` とします。最終同期後、ステージング直前に `scripts/ci/check_public_artifacts.py` を実行します。監視処理を実行した後の失敗でも、キャンセルされていなければ検査を通った状態の保存を試みます。元の失敗は維持します。診断や実行前の失敗では更新しません。
+
+`scripts/ci/check_workflows.py` は起動予定、手動起動、同時実行設定、公開前の検査順序、診断の分離、集計時の送信順序などを検査します。起動自体がなければ失敗通知も動きません。`scripts/ci/report_monitor_health.py` の定期実行作成間隔、確認成功からの時間、本文取得成功からの時間を別々に見てください。
+
+[独立起動用 Worker](scheduler/README.md) は稼働中の監視と最終確認時刻を参照して GitHub Actions を呼び出します。`last_external_tick` に保存されたイベント時刻以前の外部起動は再処理しません。起動依頼の受付だけでは取得・通知・保存の成否は判断できません。

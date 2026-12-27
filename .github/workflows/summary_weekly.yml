@@ -13,7 +13,7 @@ env:
   TZ: Asia/Tokyo
   NOTIFY_MODE: 'newly'
   NOTIFY_FROM_TODAY: '1'
-  PING_CHANNEL: '1'
+  PING_CHANNEL: '0'
   COOLDOWN_MINUTES: '180'
   BONUS_SINGLE_DELTA: '2'
   BONUS_RATIO_THRESHOLD: '0.50'
@@ -57,48 +57,15 @@ jobs:
           restore-keys: |
             pip-${{ runner.os }}-
 
-      - name: Restore Playwright cache
-        uses: actions/cache@v5
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
-          restore-keys: |
-            playwright-${{ runner.os }}-
-
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Install Playwright browsers (retry, best-effort)
-        continue-on-error: true
-        uses: nick-fields/retry@v4
-        with:
-          timeout_minutes: 10
-          max_attempts: 3
-          retry_on: error
-          retry_wait_seconds: 20
-          command: python -m playwright install --with-deps chromium
-
-      - name: Webhook疎通テスト
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
-        run: python summarize.py --period weekly --ping-only
-
       - name: Collect weekly dataset
         env:
           ALLOW_FETCH_FAILURE: ${{ github.event_name == 'schedule' && '1' || '0' }}
         run: python watch_cheeks.py summary --days 7 --raw-output weekly_summary_raw.json --no-notify
-
-      - name: Upload raw weekly summary
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v7
-        with:
-          name: weekly-summary-raw
-          path: weekly_summary_raw.json
-          if-no-files-found: error
-          retention-days: 3
 
       - name: Generate weekly summary artifact
         run: python summarize.py --period weekly --raw-data weekly_summary_raw.json --history history_masked.json --output summary_masked.json --no-notify
@@ -110,6 +77,7 @@ jobs:
           git config user.email "github-actions@github.com"
           git config user.name "github-actions"
           git pull --rebase --autostash origin ${{ github.ref_name }}
+          python scripts/ci/check_public_artifacts.py
           git add monitor_state.json history_masked.json summary_masked.json
           if git diff --cached --quiet; then
             echo "No changes to commit"

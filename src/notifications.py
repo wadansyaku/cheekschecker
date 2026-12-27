@@ -320,6 +320,10 @@ def send_slack_message(
         block_error = exc
         log.error("Slack block send failed: %s", _exception_summary(exc))
 
+    # The server may already have accepted a POST when its response was lost.
+    if isinstance(block_error, (requests.Timeout, requests.ConnectionError)):
+        log.warning("Slack delivery is unconfirmed. Skipping immediate fallback.")
+        retry_fallback = False
     if not retry_fallback:
         if raise_on_failure:
             detail = _exception_summary(block_error) if block_error else "unknown error"

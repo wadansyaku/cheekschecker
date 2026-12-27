@@ -306,3 +306,10 @@ def test_summary_store_restricts_public_text_fields(tmp_path: Path) -> None:
     assert saved["weekday_profile"] == {"月": entry}
     assert "Alice" not in path.read_text(encoding="utf-8")
     assert "女性13人" not in path.read_text(encoding="utf-8")
+
+
+def test_weekday_profile_accepts_missing_ratio_only() -> None:
+    empty = {"single": "0", "female": "0", "total": "<10", "ratio": "-"}
+    profiles = {"月": empty, "火": {**empty, "female": "-"}, "水": {**empty, "ratio": "unknown"}}
+    result = public_state.sanitize_summary_store({"weekly": {"weekday_profile": profiles}})
+    assert result["weekly"]["weekday_profile"] == {"月": empty}

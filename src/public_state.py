@@ -48,7 +48,7 @@ WARNING_THROTTLE_KEYS = (
     "weekly_fetch_failure",
     "monthly_fetch_failure",
 )
-WARNING_CATEGORY_VALUES = {"fetch_unavailable"}
+WARNING_CATEGORY_VALUES = {"fetch_unavailable", "calendar_invalid"}
 
 DEFAULT_SAFE_MASK_LABELS = {
     label
@@ -301,7 +301,7 @@ def _sanitize_weekday_profile(value: Any) -> Dict[str, Dict[str, str]]:
         profile: Dict[str, str] = {}
         complete = True
         for metric in MASK_ENTRY_KEYS:
-            label = _sanitize_mask_label(raw_profile.get(metric))
+            label = _sanitize_mask_label(raw_profile.get(metric), allow_missing=metric == "ratio")
             if label is None:
                 complete = False
                 break

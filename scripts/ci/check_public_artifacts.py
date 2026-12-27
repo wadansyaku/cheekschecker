@@ -72,6 +72,8 @@ def validate_public_artifacts(paths: tuple[Path, ...] = PUBLIC_ARTIFACTS) -> lis
         errors.extend(f"{path}:{error}" for error in _walk(data))
 
         if path.name == "history_masked.json":
+            if set(data) - {"generated_at", "mask_level", "days"}:
+                errors.append(f"{path} has unexpected history metadata")
             expected_days = public_state.sanitize_masked_days(data.get("days"))
             if data.get("days") != expected_days:
                 errors.append(f"{path} is not normalized by sanitize_masked_days")

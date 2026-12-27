@@ -61,3 +61,17 @@ def test_missing_invalid_and_future_measurements_are_unknown():
         assert report["successful_fetch_age_minutes"] is None
         assert report["scheduled_gap_minutes"]["median"] is None
         assert report["current_check_status"] == "unknown"
+
+
+def test_slow_outlier_and_pending_outage_are_visible():
+    report = build_report(
+        {"workflow_runs": [
+            {"event": "schedule", "created_at": f"2026-10-15T{t}:00Z"}
+            for t in ("00:00", "00:10", "00:20", "04:20")
+        ]},
+        {"last_fetched_at": "2026-10-15T05:55:00Z",
+         "warning_throttle": {"monitor_fetch_failure": {"consecutive_runs": 1}}},
+        now=NOW,
+    )
+    assert report["source_status"] == "failure_or_recovery_pending"
+    assert report["historical_schedule_status"] == "delayed"

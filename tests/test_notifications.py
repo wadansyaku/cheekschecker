@@ -358,3 +358,19 @@ def test_send_slack_message_strict_mode_fails_without_webhook() -> None:
             logger=_Logger(),
             raise_on_failure=True,
         )
+
+
+def test_timeout_does_not_issue_a_second_post(monkeypatch):
+    calls = []
+
+    def timeout(*args, **kwargs):
+        calls.append(1)
+        raise notifications.requests.ReadTimeout()
+
+    monkeypatch.setattr(notifications.requests, "post", timeout)
+    with pytest.raises(RuntimeError):
+        notifications.send_slack_message(
+            "https://hooks.slack.test/services/example",
+            {"text": "sample"}, "sample", raise_on_failure=True,
+        )
+    assert calls == [1]

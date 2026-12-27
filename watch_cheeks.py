@@ -27,7 +27,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, fields, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import requests
@@ -38,6 +38,8 @@ from src.calendar_parser import (
     infer_entry_date,
     parse_day_entries as _parse_day_entries,
 )
+from src.calendar_grid import GridError, parse_grid
+from src.calendar_source import FRAME, fetch_grid, is_grid_source
 from src.domain import DOW_EN, DOW_JP, DailyEntry, JST
 from src.logging_config import configure_logging, get_logger
 from src.masking import (
@@ -120,7 +122,13 @@ class Settings:
 
 
 class CalendarFetchError(RuntimeError):
-    """Raised when both primary and fallback fetch paths fail."""
+    """A fetch or validation failed. Do not advance the observation clock."""
+
+    category = FETCH_UNAVAILABLE_WARNING_CATEGORY
+
+
+class CalendarValidationError(CalendarFetchError):
+    category = "calendar_invalid"
 
 
 @dataclass
@@ -313,36 +321,16 @@ def parse_day_entries(
     reference_date: Optional[date] = None,
 ) -> List[DailyEntry]:
     cfg = settings or load_settings()
+    if is_grid_source(cfg.target_url) or "calnav" in html:
+        try:
+            return parse_grid(html, cfg, reference_date or datetime.now(tz=JST).date())
+        except GridError as exc:
+            raise CalendarValidationError(str(exc)) from None
     return _parse_day_entries(html, settings=cfg, reference_date=reference_date)
 
 
 def log_parsing_snapshot(entries: Sequence[DailyEntry], logical_today: date) -> None:
-    days = [entry.business_day.day for entry in entries]
-    if days:
-        LOGGER.debug(
-            "[DEBUG] days_coverage: count=%d min=%s max=%s", len(days), min(days), max(days)
-        )
-    else:
-        LOGGER.debug("[DEBUG] days_coverage: count=0 min=None max=None")
-    preview_first = [
-        f"{entry.business_day} 単女{entry.single_female} 女{entry.female} 男{entry.male} 全{entry.total} ({int(entry.ratio*100)}%)"
-        for entry in entries[:10]
-    ]
-    preview_last = [
-        f"{entry.business_day} 単女{entry.single_female} 女{entry.female} 男{entry.male} 全{entry.total} ({int(entry.ratio*100)}%)"
-        for entry in entries[-5:]
-    ]
-    LOGGER.debug("[DEBUG] first10: %s", preview_first)
-    LOGGER.debug("[DEBUG] last5: %s", preview_last)
-
-    latest_nonzero = None
-    for entry in reversed(entries):
-        if entry.total > 0:
-            latest_nonzero = (
-                f"{entry.business_day} {entry.dow_en} total={entry.total} female={entry.female} single={entry.single_female} ratio={entry.ratio:.2f}"
-            )
-            break
-    LOGGER.debug("[DEBUG] latest_nonzero: %s", latest_nonzero or "なし")
+    LOGGER.info("Calendar checked business_day=%s calendar_days=%d", logical_today, len(entries))
 
 
 def _format_business_label(target: date, logical_today: date) -> str:
@@ -520,6 +508,9 @@ def _build_slack_blocks(
             {"type": "plain_text", "text": "日付は曜日別の締め時刻で区切る営業日です。最新状況はカレンダーで確認してください。"},
         ]},
     ]
+    if is_grid_source(settings.target_url):
+        blocks[0]["text"]["text"] = "予約条件に到達しました" if stage_notifications else "予約状況の更新"
+        blocks[1]["elements"] = [{"type": "plain_text", "text": f"確認 {observed} ・ {logical_today:%m/%d} 営業日基準"}]
     if settings.ping_channel and stage_notifications:
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "<!channel>"}})
     if stage_notifications:
@@ -541,6 +532,9 @@ def _build_slack_blocks(
         )
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "*人数更新*"}})
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": lines}})
+    if is_grid_source(settings.target_url):
+        blocks.append({"type": "context", "elements": [{"type": "plain_text",
+            "text": "掲示板からの推計です。複数は2人、複数のペアは2組として集計し、実際の来店は確認していません。"}]})
     if blocks:
         blocks.append(
             {
@@ -742,6 +736,8 @@ def _robots_path_allowed(
 ) -> bool:
     parsed = urlparse(target_url)
     target_path = parsed.path or "/"
+    if parsed.query:
+        target_path += "?" + parsed.query
     rules = _parse_matching_robots_rules(robots_text, user_agent=user_agent)
     best_match: Optional[Tuple[int, str]] = None
 
@@ -774,20 +770,30 @@ def check_robots_allow(settings: Settings) -> bool:
     robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
     try:
         response = requests.get(robots_url, timeout=10)
-        if response.status_code >= 400:
-            LOGGER.warning("robots.txt unavailable (%s); skipping enforcement", response.status_code)
+        if response.status_code in (404, 410):
             return True
+        if response.status_code != 200:
+            LOGGER.warning("Cannot confirm robots policy (HTTP %s)", response.status_code)
+            return False
+        targets = [settings.target_url]
+        if is_grid_source(settings.target_url):
+            targets.append(urljoin(settings.target_url, FRAME))
+        return all(_robots_path_allowed(response.text, target_url=url) for url in targets)
+    except requests.RequestException:
+        LOGGER.warning("Cannot confirm robots policy")
+        return False
 
-        allowed = _robots_path_allowed(response.text, target_url=settings.target_url)
-        if not allowed:
-            LOGGER.warning("robots.txt disallows target_url=%s; skipping fetch", settings.target_url)
-        return allowed
-    except Exception as exc:  # pragma: no cover
-        LOGGER.warning("robots enforcement failed (%s); proceeding cautiously", exc)
-        return True
 
-
-async def fetch_calendar_html(settings: Settings) -> Tuple[str, str]:
+async def fetch_calendar_html(settings: Settings, *, summary_days: int = 0) -> Tuple[str, str]:
+    if is_grid_source(settings.target_url):
+        day = derive_business_day(datetime.now(tz=JST), settings.rollover_hours)
+        try:
+            html = fetch_grid(settings.target_url, day, _build_user_agent(settings), summary_days=summary_days)
+        except GridError as exc:
+            raise CalendarValidationError(str(exc)) from None
+        except requests.RequestException as exc:
+            raise CalendarFetchError(f"Calendar transport failed ({type(exc).__name__})") from None
+        return html, urljoin(settings.target_url, FRAME)
     LOGGER.info("Fetching calendar HTML from %s", settings.target_url)
     try:
         return await _fetch_calendar_html_playwright(settings)
@@ -928,24 +934,26 @@ def _build_fetch_failure_payload(
     last_fetched_at: Any = None,
     detail_url: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], str, List[Tuple[str, List[str]]]]:
-    fallback = f"{title}: {message}"
+    last = _format_public_state_datetime(last_fetched_at)
+    fallback = f"{title}　{message}。前回成功取得: {last}。最新状況は不明です。掲載元を確認してください。"
     operational_lines = [
         message,
-        f"原因カテゴリ: {category}",
-        "最新状況は不明です。次回の監視実行で再試行します。急ぐ場合はカレンダーを直接確認してください。",
+        "最新状況は不明です。予定を決める前にカレンダーをご確認ください。",
+        f"前回成功取得: {last}",
     ]
     if consecutive_runs is not None:
         operational_lines.append(f"連続失敗: {consecutive_runs}回")
-    operational_lines.append(f"前回成功取得: {_format_public_state_datetime(last_fetched_at)}")
     if suppressed_runs is not None:
         operational_lines.append(f"前回通知後の抑制: {suppressed_runs}回")
     if _is_valid_http_url(detail_url):
         operational_lines.append("詳細: GitHub Actions run")
 
     sections = [
-        ("実行結果", operational_lines),
+        ("実行結果", [*operational_lines, f"原因カテゴリ: {category}"]),
     ]
-    block_text = "*実行結果*\n" + "\n".join(operational_lines)
+    block_text = "\n".join(
+        line for line in operational_lines if not line.startswith("詳細:") and line != "前回通知後の抑制: 0回"
+    )
     blocks: List[Dict[str, Any]] = [
         {
             "type": "header",
@@ -974,6 +982,9 @@ def _build_fetch_failure_payload(
             }
         )
     if action_elements:
+        action_elements.reverse()
+        if _is_valid_http_url(target_url):
+            action_elements[0]["style"] = "primary"
         blocks.append(
             {
                 "type": "actions",
@@ -1001,6 +1012,14 @@ def _build_fetch_recovery_payload(
         f"復旧前の連続失敗: {consecutive_runs}回",
         "これは監視の復旧通知です。予約条件の達成通知とは別です。",
     ]
+    if is_grid_source(settings.target_url):
+        day = derive_business_day(recovered_at, settings.rollover_hours)
+        next_day = day + timedelta(days=1)
+        lines = [
+            f"{day:%m/%d}・{next_day:%m/%d}の営業分を続けて2回読み取れたため、自動通知を再開しました。",
+            f"確認日時　{recovered_at.astimezone(JST):%Y/%m/%d %H:%M} JST",
+            "停止中の変化は追跡できていません。現在の掲載状況はカレンダーでご確認ください。",
+        ]
     fallback = title + "\n" + "\n".join(lines)
     blocks: List[Dict[str, Any]] = [
         {"type": "header", "text": {"type": "plain_text", "text": title}},
@@ -1034,18 +1053,10 @@ def _build_summary_fetch_failure_raw_payload(
 
 
 def sanitize_html(html: str) -> str:
-    safe_chars = set("0123456789♂♀<>/\n\r\t =\"'()-:_;,.#")
-    sanitized_chars: List[str] = []
-    for ch in html:
-        if ch in safe_chars:
-            sanitized_chars.append(ch)
-        elif ch.isspace():
-            sanitized_chars.append(" ")
-        elif ch in {"・", "~", "〜"}:
-            sanitized_chars.append(ch)
-        else:
-            sanitized_chars.append("□")
-    return "".join(sanitized_chars)
+    # Never transliterate user-supplied HTML into an artifact. Numeric IDs,
+    # punctuation and participant markers can survive character substitution.
+    kind = "grid" if "calnav" in html else "table"
+    return f'<!doctype html><meta charset="utf-8"><p>Validated calendar ({kind}). Source omitted.</p>'
 
 
 def _filter_entries_for_notifications(
@@ -1134,7 +1145,7 @@ def _process_single_entry(
     prev_state: Dict[str, Any],
     now_ts: int,
     settings: Settings,
-) -> Tuple[Optional[str], str, int, Dict[str, Any]]:
+) -> Tuple[Optional[str], str, Optional[int], Dict[str, Any]]:
     """Process a single entry for notifications.
 
     Args:
@@ -1194,7 +1205,7 @@ def _categorize_notifications(
         return
 
     previous_met = bool(prev_state.get("met"))
-    if entry.meets and not previous_met:
+    if entry.meets and not previous_met and prev_state.get("stage") not in ("initial", "bonus"):
         newly_met.append(entry)
 
     if entry.meets and settings.notify_mode == "changed":
@@ -1251,6 +1262,8 @@ def process_notifications(
     newly_met: List[DailyEntry] = []
     changed_counts: List[DailyEntry] = []
 
+    if len({entry.business_day for entry in filtered}) != len(filtered):
+        raise CalendarValidationError("Duplicate target date")
     for entry in filtered:
         key = _date_key(entry.business_day)
         prev_state = _coerce_monitor_day_state(days_state.get(key))
@@ -1302,6 +1315,17 @@ def process_notifications(
     )
     observed = _format_public_state_datetime(state.get("last_fetched_at") or datetime.now(tz=JST).isoformat())
     payload = {"text": f"Cheekschecker 予約状況の更新\n確認: {observed}\n{fallback}", "blocks": blocks or None, "unfurl_links": False, "unfurl_media": False}
+    if is_grid_source(settings.target_url):
+        dates = sorted({e.business_day for e, _ in stage_notifications}
+                       | {e.business_day for e in newly_met + changed_counts})
+        labels = "・".join(d.strftime("%m/%d") for d in dates)
+        payload["text"] = f"{labels} 営業分の予約状況を更新しました。確認 {observed}。掲示板からの推計です。{settings.target_url}"
+        observed_dt = _parse_state_datetime(state.get("last_fetched_at"))
+        if observed_dt and observed_dt.date() != logical_today:
+            for block in blocks:
+                if block.get("type") == "section":
+                    content = block["text"]["text"]
+                    block["text"]["text"] = content.replace("今日: ", "").replace("明日: ", "")
     if settings.ping_channel and not blocks:
         payload["text"] = f"<!channel> {payload['text']}"
     notify_slack(payload, settings, fallback_text=step_fallback)
@@ -1514,6 +1538,7 @@ def _record_warning_event(
     category: str,
     now: datetime,
     throttle_minutes: int,
+    daytime_only: bool = False,
 ) -> Tuple[bool, int]:
     entry = _warning_throttle_entry(state, key)
     suppressed_before = int(entry.get("suppressed_runs") or 0)
@@ -1525,6 +1550,11 @@ def _record_warning_event(
         or now.astimezone(JST) - last_warned_at >= timedelta(minutes=throttle_minutes)
     )
 
+    if (daytime_only or consecutive_runs >= 4) and last_warned_at is not None and throttle_minutes > 0:
+        # During a prolonged outage, keep recording failures but remind
+        # at most once per local day, during daytime hours.
+        local = now.astimezone(JST)
+        should_warn = should_warn and 9 <= local.hour < 21 and local.date() > last_warned_at.astimezone(JST).date()
     entry["last_seen_at"] = now.astimezone(JST).isoformat()
     entry["consecutive_runs"] = consecutive_runs
     entry["last_category"] = category
@@ -1560,6 +1590,9 @@ def should_skip_by_http_headers(
     *,
     now: Optional[datetime] = None,
 ) -> Tuple[bool, Dict[str, Optional[str]]]:
+    if is_grid_source(settings.target_url):
+        # The parent page validators cannot establish iframe freshness.
+        return False, {"etag": None, "last_modified": None}
     try:
         response = requests.head(settings.target_url, timeout=10)
         response.raise_for_status()
@@ -1594,9 +1627,35 @@ def should_skip_by_http_headers(
         return False, {"etag": None, "last_modified": None}
 
 
+def read_observation(settings: Settings, *, summary_days: int = 0) -> tuple[str, list[DailyEntry], datetime, date]:
+    """Use the completion time consistently, including across business-day cutoffs."""
+    if summary_days and is_grid_source(settings.target_url):
+        html, _ = asyncio.run(fetch_calendar_html(settings, summary_days=summary_days))
+    else:
+        html, _ = asyncio.run(fetch_calendar_html(settings))
+    finished = datetime.now(tz=JST)
+    day = derive_business_day(finished, settings.rollover_hours)
+    entries = parse_day_entries(html, settings=settings, reference_date=day)
+    if not entries:
+        raise CalendarValidationError("No recognizable calendar entries in source")
+    dates = {e.business_day for e in entries}
+    if len(dates) != len(entries):
+        raise CalendarValidationError("Duplicate calendar dates")
+    if not summary_days:
+        if not {day, day + timedelta(days=1)} <= dates:
+            raise CalendarValidationError("Missing target business day")
+    elif is_grid_source(settings.target_url):
+        required = {day - timedelta(days=i) for i in range(2 * summary_days)}
+        if not required <= dates:
+            raise CalendarValidationError("Incomplete summary window")
+    return html, entries, finished, day
+
+
 def monitor(settings: Settings, *, output_sanitized: Optional[Path] = None, external_tick: str | None = None) -> None:
     if not check_robots_allow(settings):
         LOGGER.warning("Fetch skipped due to robots.txt policy")
+        if os.getenv("GITHUB_ACTIONS") == "true":
+            print("::warning title=Calendar observation skipped::robots policy unavailable or denied")
         append_step_summary(
             STEP_SUMMARY_TITLE_MONITOR,
             [("実行結果", ["robots.txtにより取得をスキップ"])],
@@ -1635,21 +1694,30 @@ def monitor(settings: Settings, *, output_sanitized: Optional[Path] = None, exte
         return
 
     try:
-        html, _ = asyncio.run(fetch_calendar_html(settings))
-        entries = parse_day_entries(html, settings=settings, reference_date=logical_today)
-        if not entries:
-            raise CalendarFetchError("No recognizable calendar entries in source")
+        html, entries, recovered_at, logical_today = read_observation(settings)
+        pending = _warning_throttle_entry(state, MONITOR_FETCH_FAILURE_WARNING_KEY)
+        if is_grid_source(settings.target_url) and pending["last_warned_at"] and pending["consecutive_runs"]:
+            first_day = logical_today
+            html, entries, recovered_at, logical_today = read_observation(settings)
+            if first_day != logical_today:
+                raise CalendarValidationError("Business date changed during recovery")
     except CalendarFetchError as exc:
         detail = _short_error_message(exc)
-        message = "外部サイト取得失敗のため今回の monitor はスキップしました"
+        message = ("カレンダーの形式または対象日を確認できず、自動判定を保留しました"
+                   if isinstance(exc, CalendarValidationError) else "外部サイト取得失敗のため自動判定を保留しました")
+        if tick is not None:
+            state["last_external_tick"] = tick.isoformat()
         LOGGER.warning("%s detail=%s", message, detail)
+        if os.getenv("GITHUB_ACTIONS") == "true":
+            print(f"::warning title=Calendar observation unavailable::{exc.category}")
         previous_warning = dict(_warning_throttle_entry(state, MONITOR_FETCH_FAILURE_WARNING_KEY))
         should_warn, suppressed_runs = _record_warning_event(
             state,
             key=MONITOR_FETCH_FAILURE_WARNING_KEY,
-            category=FETCH_UNAVAILABLE_WARNING_CATEGORY,
+            category=exc.category,
             now=now,
             throttle_minutes=settings.warning_throttle_minutes,
+            daytime_only=is_grid_source(settings.target_url),
         )
         throttle_entry = _warning_throttle_entry(state, MONITOR_FETCH_FAILURE_WARNING_KEY)
         if not settings.allow_fetch_failure:
@@ -1658,11 +1726,11 @@ def monitor(settings: Settings, *, output_sanitized: Optional[Path] = None, exte
             save_state(state)
             raise
         payload, fallback, sections = _build_fetch_failure_payload(
-            title="Cheekschecker Monitor",
+            title="予約の自動通知が止まっています",
             message=message,
             detail=detail,
             target_url=settings.target_url,
-            category=FETCH_UNAVAILABLE_WARNING_CATEGORY,
+            category=exc.category,
             consecutive_runs=int(throttle_entry.get("consecutive_runs") or 0),
             suppressed_runs=suppressed_runs,
             last_fetched_at=state.get("last_fetched_at"),
@@ -1698,7 +1766,6 @@ def monitor(settings: Settings, *, output_sanitized: Optional[Path] = None, exte
             )
         save_state(state)
         return
-    recovered_at = datetime.now(tz=JST)
     prior_warning = _warning_throttle_entry(state, MONITOR_FETCH_FAILURE_WARNING_KEY)
     recovery_pending = bool(prior_warning["consecutive_runs"] and prior_warning["last_warned_at"])
     state.update(header_info)
@@ -1716,7 +1783,7 @@ def monitor(settings: Settings, *, output_sanitized: Optional[Path] = None, exte
     log_parsing_snapshot(entries, logical_today)
     # Persist the observation before announcing it. A later notification or
     # Step Summary failure can then checkpoint a consistent public snapshot.
-    update_masked_history(entries, settings=settings)
+    update_masked_history([e for e in entries if e.business_day == logical_today], settings=settings)
     processed_state = process_notifications(entries, settings=settings, logical_today=logical_today, state=state)
     if recovery_pending:
         # Deliver ordinary changes first. Keep the warning pending in that
@@ -1748,6 +1815,9 @@ def summary(
 ) -> None:
     now = datetime.now(tz=JST)
     logical_today = derive_business_day(now, settings.rollover_hours)
+
+    if raw_output is not None:
+        notify = False
 
     if not check_robots_allow(settings):
         LOGGER.warning("Summary skipped due to robots.txt policy")
@@ -1784,10 +1854,7 @@ def summary(
         return
 
     try:
-        html, _ = asyncio.run(fetch_calendar_html(settings))
-        entries = parse_day_entries(html, settings=settings, reference_date=logical_today)
-        if not entries:
-            raise CalendarFetchError("No recognizable calendar entries in source")
+        html, entries, _, logical_today = read_observation(settings, summary_days=days)
     except CalendarFetchError as exc:
         if not settings.allow_fetch_failure:
             raise
@@ -1825,10 +1892,12 @@ def summary(
             append_step_summary(summary_title, sections, fallback_text)
             notify_slack(payload, settings)
         return
-    update_masked_history(entries, settings=settings)
+    update_masked_history([e for e in entries if e.business_day == logical_today], settings=settings)
     bundle = select_summary_bundle(entries, logical_today=logical_today, days=days)
     raw_payload = _build_raw_summary_payload(bundle, logical_today=logical_today, days=days)
 
+    if is_grid_source(settings.target_url):
+        raw_payload["source_grid"] = True
     if raw_output:
         raw_output.parent.mkdir(parents=True, exist_ok=True)
         raw_output.write_text(json.dumps(raw_payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1881,6 +1950,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Cheeks calendar monitor")
     subparsers = parser.add_subparsers(dest="command", required=False)
 
+    subparsers.add_parser("monitor-probe", help="Validate both business dates twice without posting or writing state")
     monitor_parser = subparsers.add_parser("monitor", help="Run monitoring notifications")
     monitor_parser.add_argument("--sanitized-output", type=Path, help="Path to save sanitized HTML")
     monitor_parser.add_argument("--external-tick", help="ISO timestamp of the independent scheduler event")
@@ -1915,6 +1985,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     if args.command in {None, "monitor"}:
         sanitized_path = getattr(args, "sanitized_output", None)
         monitor(settings, output_sanitized=sanitized_path, external_tick=getattr(args, "external_tick", None))
+    elif args.command == "monitor-probe":
+        if not check_robots_allow(replace(settings, robots_enforce=True)):
+            raise CalendarFetchError("Calendar probe blocked by source policy")
+        _, _, _, first = read_observation(settings)
+        _, _, _, second = read_observation(settings)
+        if first != second:
+            raise CalendarValidationError("Business date changed during probe")
+        print(f"Validated twice: {first} and {first + timedelta(days=1)} (no state or notifications)")
     elif args.command == "monitor-diagnostic":
         if args.scenario == "all":
             send_slack_diagnostic_suite(settings)

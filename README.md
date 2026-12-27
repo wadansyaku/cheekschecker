@@ -1,138 +1,98 @@
-# cheekschecker
+# Cheekschecker
 
-Cheekschecker は公開カレンダーを巡回し、女性参加が濃い営業日を Slack に通知する運用基盤です。Playwright でカレンダーを取得し、BeautifulSoup で表を解析し、Slack Incoming Webhook へ Block Kit 形式で情報を投稿します。公開リポジトリ運用を前提に、永続化するのは公開安全な状態と帯域化済みデータのみです。
+公開カレンダーの掲載内容から、当日と翌日の営業日について条件の達成を判定し、Slack に知らせます。掲載情報からの推計なので、実際の来店人数や空き状況は確認できません。判断するときは通知の確認時刻とリンク先のカレンダーを見てください。
 
-現行の運用前提は [CURRENT_ARCHITECTURE.md](CURRENT_ARCHITECTURE.md) を基準にしてください。改善計画と検証記録は [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) を参照します。`SYSTEM_IMPROVEMENT_ANALYSIS.md` と `PARALLEL_TASK_PLAN.md` は履歴資料です。
+仕組みと保存項目は [CURRENT_ARCHITECTURE.md](CURRENT_ARCHITECTURE.md) にまとめています。[IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) など過去の検証記録には旧方式の説明も含まれます。
 
-## 監視と通常通知（monitor）
-- JST の営業日ロールオーバーを実装し、曜日ごとの締め時刻までに追加されたセルも「論理営業日」へ正しく再割り当てします。
-- 通知対象は「論理営業日で今日以降」のセルのみです。過去セルは記録されますが Slack 通知は抑止されます（営業日ロールオーバー前提）。
-- 通常通知は今日・明日の営業日に限定し、初回達成と新規成立の重複掲載を避けます。Slack には確認時刻、営業日、人数の意味、カレンダーへの導線を表示します。
-- 予約通知の状態は Slack の送信受付後に保存します。Webhook 未設定・送信失敗は実行失敗として扱い、通知済み状態を進めません。受付成功は受信者への到着・既読を保証しません。受付後の保存・push 失敗では再実行時の重複が残り得ます。
-- scheduled `monitor` の正式モードは `NOTIFY_MODE=newly` です。公開 workflow では `changed` 通知の継続保証は行いません。
-- `monitor` ワークフローでは Playwright を用いた取得、`monitor_state.json` の更新、`history_masked.json` の更新、Block Kit での投稿を行います。robots.txt が `Disallow` の場合は WARN ログを出して解析をスキップし、Slack には投稿しません。
-- scheduled workflow では upstream の一時的な接続失敗を warning skip として扱います。外部サイト timeout だけでは job failure にせず、step summary / Slack warning で観測します。Slack warning は raw exception の繰り返しではなく、原因カテゴリ、連続失敗回数、前回成功、抑制回数、詳細リンクを中心にし、`WARNING_THROTTLE_MINUTES` で抑制します。公開状態には時刻・回数・粗いカテゴリだけを保存します。
-- 送信済みの取得失敗警告から回復した場合は、取得・解析の成功を確認してから「監視が復旧しました」を一度通知します。復旧通知はメンションせず、予約条件の達成とは区別します。警告の送信に失敗していた場合は復旧通知を出しません。復旧通知だけの送信失敗は実行ログとStep Summaryに記録し、通常通知の受付状態を保存して次回再試行します。
-- 取得前に HEAD リクエストで ETag / Last-Modified を確認し、未更新であればフェッチをスキップします。ただし `last_fetched_at` が古い、または未記録の場合は強制的に再取得します。結果は GitHub Step Summary にも反映され、Slack と整合します。
-- ETag が双方にある場合は ETag を優先し、Last-Modified の一致で変更を打ち消しません。営業日の切替後と取得失敗の記録がある場合も再取得します。新しい validator と取得成功時刻はカレンダー解析成功後に更新し、解析結果が空の場合は取得不能として扱います。
-- monitor の Slack 通知は実通知用の詳細を保ちますが、`GITHUB_STEP_SUMMARY` には raw counts ではなく public-safe band 表現を追記します。過去履歴を GitHub 上で確認しやすくしつつ、公開面へ exact 値を残しません。
-- Slack の `@channel` は基準達成の stage notification に限定し、人数更新、fetch warning、diagnostic には使いません。
-- 公開リポジトリに残す monitor 状態は `monitor_state.json` に限定し、`days[date]` には `met`、`stage`、`last_notified_at` だけを保存します。`last_fetched_at` は HEAD skip の鮮度判定用、`warning_throttle` は warning 抑制用の公開安全な operational metadata です。raw counts、exact ratio、例外メッセージは保存しません。
+## 通知の読み方
 
-## 週次／月次サマリー（summary）
-- `.github/workflows/summary_weekly.yml`（毎週月曜）と `.github/workflows/summary_monthly.yml`（毎月 1 日）が `watch_cheeks.py summary` で最新データを取得し、`summarize.py` で集計します。生データ収集時は `--no-notify` フラグで Slack 送信を抑止し、summary artifact を commit した後に `summarize.py --notify-only` で Slack へ通知します。
-- `summarize.py` は `history_masked.json` と当該 run の raw dataset を使って、public-safe approximation の summary を生成します。長期の exact reconstruction は行いません。
-- Slack には Block Kit（header → context → 最新観測・期間帯域 → Top3 → 傾向・データ充足 → actions）で投稿します。月跨ぎの誤読を防ぐため、日付表示は日番号だけでなく月も含めます。表現は band / trend / rank ベースで、raw average を装う exact wording は避けます。取得失敗は「未取得」、観測データなしは「観測なし」、比較不能は「比較データ不足」と表示します。エラー時のみプレーンテキストへフォールバックし、両方失敗した場合は実行失敗になります。
-- 欠けた人数、非数、不整合な人数は観測として数えません。未取得を0人に置き換えず、実際に取得した0人とは区別します。比率は人数から算出し、小数を含む境界付近でも正しい帯域へ分類します。
-- サマリーで生成した情報は GitHub Step Summary にも同じブロック構成で記録され、レポートの監査・再確認が容易です。
-- `summary_masked.json` は `weekly` / `monthly` キーを維持しつつ、`mode: "public-safe"`、`status`、`coverage` metadata を含みます。取得元が利用できない場合は stale な成功結果を残さず `status: "source-unavailable"` に更新します。
-- リポジトリにコミットされるのは `monitor_state.json`、`summary_masked.json`、`history_masked.json` で、いずれも公開安全な情報だけを保持します（個人名・生値・raw counts は保存しません）。
-- `--raw-output` を指定したり `--no-notify` を付けて実行すると Slack 投稿は行わず、生データ収集だけを行えます。summary raw dataset は exact 値を含むため、GitHub Actions では manual dispatch の短期診断 artifact としてのみアップロードします。
-- summary ワークフローは monitor と同じ writer transaction で動き、push failure は失敗として扱います。
+- **営業日**は日本時間の曜日別締め時刻で切り替わります。深夜はカレンダー上の昨日がまだ当日扱いになる場合があります。
+- **人数**は日付ごとの掲載区分と記号を使って推計します。「複数」は2人、複数のペアは2組として扱います。単独女性は女性の内数です。同じ日に同じ区分・同じ正規化済み表示名の投稿が複数あればまとめます。同名の別人や別名の同一人物は識別できません。
+- **初回と追加通知**は営業日ごとに管理します。最初から追加条件も満たせば1件にまとめます。通常条件の達成後に初めて追加条件に届いたときだけ追加で知らせます。同じ状態が続いても繰り返しません。
+- **再成立**は、一度だけ条件を下回っても通知しません。前回の通知から所定の時間が経過し、連続して2回以上の未達を確認した時点で、次の成立を通知できるようになります。取得できなかった回は未達に数えません。
+- 定期監視では全体メンションを無効にしています。Slack からの受付応答で通知状態を進めます。個々の端末への到着や既読は分かりません。
 
-## GitHub Actions の構成
-- `.github/workflows/monitor.yml`：10分間隔の起動を予約していますが、GitHub Actionsの起動遅延・欠落により実際の確認間隔は長くなることがあります。通知内の確認時刻を基準にしてください。`monitor_state.json` と `history_masked.json` を更新し、writer jobで保存します。手動実行時はサニタイズ済みHTMLもArtifact化します。
-- `monitor.yml` の手動実行で `send_monitor_diagnostic=true` を指定すると、実予約データではないsynthetic payloadを正式Webhookへ送ります。`diagnostic_scenario=all` は通常通知・週次のデータ不足・取得失敗・観測なし・監視復旧の5状態、`monitor` は通常通知のみです。メンションを強制無効化し、通常monitor、Artifact upload、commitをスキップして監視stateを更新しません。Webhook未設定や送信失敗はjob failureです。
-- 通常の手動monitorは、更新ヘッダーが一致していても再取得し、要求されたsanitized artifactを生成します。scheduled monitorの取得省略は維持します。
-- `external_trigger=true` は独立した定期起動向けの通常監視です。artifactを作らず、取得失敗は警告とpending stateを保存します。`external_tick` の同一/過去イベントは重複処理しません。[独立起動Workerの設置手順](scheduler/README.md)は実装・検証済みですが、Cloudflareへの新規設置と専用認証は未実施です。
-- `send_monitor_diagnostic=true, diagnostic_scenario=failure-job` は意図的な失敗で実際のfailure jobを検証します。通常の監視stateを変更せず、Slackには「診断」と明示した障害通知だけを送ります。
-- monitorが実行された後の失敗でも、キャンセル時を除き公開データ検査を通ったcheckpointをcommitします。元の実行失敗は維持します。実行前の障害・診断ではcheckpointを作りません。
-- `.github/workflows/summary_weekly.yml`：週次サマリーを作成し、Slack へ投稿、`history_masked.json` と `summary_masked.json` を更新します。手動実行時は「Cheekschecker: Webhook OK」で疎通確認後に本投稿を行います。
-- `.github/workflows/summary_monthly.yml`：月次サマリーを作成し、Slack へ投稿、`history_masked.json` と `summary_masked.json` を更新します。週次と同じ writer transaction で commit / push します。
-- すべてのワークフローで `TZ=Asia/Tokyo`、`ROBOTS_ENFORCE=1` を設定し、robots.txt を尊重します。
-- JavaScript action は `FORCE_JAVASCRIPT_ACTIONS_TO_NODE24=true` で Node.js 24 実行へ opt-in し、GitHub Actions runner の Node.js 20 removal に先行対応します。
+## 何を取得するか
 
-### Manual dispatch 診断 artifact
-| workflow | artifact | source | retention | 公開安全性 |
-| --- | --- | --- | --- | --- |
-| `monitor.yml` | `sanitized-table` | `fetched_table_sanitized.html` | 3 days | サニタイズ済み HTML。元 HTML 派生のため短期診断限定 |
-| `monitor.yml` | `masked-history` | `history_masked.json` | 3 days | public-safe snapshot |
-| `monitor.yml` | `monitor-state` | `monitor_state.json` | 3 days | public-safe operational state |
-| `summary_weekly.yml` | `weekly-summary-raw` | `weekly_summary_raw.json` | 3 days | exact 値を含むため manual dispatch 限定 |
-| `summary_monthly.yml` | `monthly-summary-raw` | `monthly_summary_raw.json` | 3 days | exact 値を含むため manual dispatch 限定 |
+既定のページでは、親ページが参照する月別カレンダーを確認し、必要な月を HTTP で直接取得します。親ページの更新ヘッダーだけではカレンダー内の変化を判定できないため、毎回本文を確認します。個別投稿のリンクにはアクセスしません。応答が途中で途切れた場合などに限り、1秒後にそのページを1回だけ再取得します。
 
-## GitHub Actions の安定化
-- monitor / weekly / monthly の writer workflow は同じ `concurrency` group を使い、公開状態の同時更新を防ぎます。
-- monitor / weekly / monthly すべてに `timeout-minutes`（10 / 15 / 20 分）を設定し、ハングアップを抑止しています。
-- `actions/cache@v5` で pip / Playwright のキャッシュを共有し、安定かつ高速なデプロイを実現しています。
-- 生成物（サニタイズ済み HTML や期間生データ JSON）は Artifact として最長 3 日間だけ保持し、生データの露出を最小化しています。
-- writer job だけに `contents: write` を付与し、failure 通知 job には write 権限を持たせません。
-- failure 通知 job は `scripts/ci/build_slack_failure_payload.py` で Slack payload を生成し、inline JSON / inline Python を workflow に戻さない契約にしています。workflow 名・branch・trigger は mrkdwn を壊さないように正規化し、ログ URL は http/https のみボタン化します。
-
-## 環境変数・Secrets（抜粋）
-| 変数 | 用途 | 備考 |
+| 処理 | 必要な日付 | 結果 |
 | --- | --- | --- |
-| `TARGET_URL` | 監視対象ページ | robots.txt で許可されているパスのみ解析します |
-| `SLACK_WEBHOOK_URL` | Slack Incoming Webhook | Secrets で管理。送信対象がある場合の未設定は実行失敗。集計のみは `--no-notify` を使用 |
-| `NOTIFY_MODE` / `NOTIFY_FROM_TODAY` | 通常通知の挙動 | `NOTIFY_FROM_TODAY=1` で今日以降のみ通知 |
-| `COOLDOWN_MINUTES` / `BONUS_SINGLE_DELTA` / `BONUS_RATIO_THRESHOLD` | 通常通知の追加条件 | 値は Secrets/環境変数で管理し、README では具体値を公開しません |
-| `ROLLOVER_HOURS_JSON` | 曜日別ロールオーバー設定 | 営業日ロールオーバーの締め時刻（JST） |
-| `MASK_LEVEL` | マスキング強度 | `history_masked.json` / `summary_masked.json` の帯域粒度 |
-| `MASK_CONFIG_PATH` | マスキング設定 JSON | band 定義を差し替える場合のみ使用。公開保存できるラベルは既定の既知ラベルに限定 |
-| `ROBOTS_ENFORCE` | robots.txt 準拠 | `1` で Disallow を尊重します。monitor は取得と Slack 通知をスキップし、summary は source-unavailable marker を残します |
-| `ALLOW_FETCH_FAILURE` | 外部取得失敗の graceful degrade | scheduled workflow では `1`。upstream timeout を warning skip に落とし、manual dispatch では `0` のまま fail させます |
-| `UA_CONTACT` | User-Agent 連絡先 | 監視主体の連絡先メールなど |
-| `HEAD_SKIP_MAX_AGE_MINUTES` | HEAD 未更新時の最大 skip 鮮度 | 既定は 180。`0` で HEAD skip を無効化し、毎回取得します |
-| `WARNING_THROTTLE_MINUTES` | scheduled monitor の Slack warning 抑制 | 既定は 180。`0` で抑制を無効化します |
+| 通常監視 | 当日と翌日。月末は翌月も取得 | 対象日が両方そろった場合に条件を判定 |
+| 週次集計 | 当日までの7日とその直前の7日 | 直近7日分の概算と前期比 |
+| 月次集計 | 当日までの30日とその直前の30日 | 直近30日分の概算と前期比 |
 
-## セットアップ
-1. Python 3.11 以上と Playwright を準備します。
-   ```bash
-   python -m venv .venv
-   source .venv/bin/activate
-   pip install -r requirements.txt
-   python -m playwright install --with-deps chromium
-   ```
-2. 必要な環境変数を設定して監視を実行します。
-   ```bash
-   export SLACK_WEBHOOK_URL="https://hooks.slack.com/services/..."
-   python watch_cheeks.py monitor
-   ```
-3. 通常通知の診断は `python watch_cheeks.py monitor-diagnostic`、5状態すべての診断は `python watch_cheeks.py monitor-diagnostic --scenario all` で実行します。正式Webhookを使用しますが、実予約の取得やstateの更新は行いません。
-4. サマリーのみ実行する場合は `python watch_cheeks.py summary --days 7 --raw-output weekly.json --no-notify` → `python summarize.py --period weekly --raw-data weekly.json --no-notify` → commit → `python summarize.py --period weekly --raw-data weekly.json --notify-only` のように呼び出します。`summary_masked.json` に丸めた結果を先に残し、その後 Slack へ Block Kit を送信します。
-   - **履歴ファイルの競合対策**：`monitor_state.json`、`history_masked.json`、`summary_masked.json` は共通 writer transaction で更新します。手動実行前に `git pull --rebase --autostash` を走らせて最新化してください。
+週次・月次は当日を含む移動期間です。途中の営業日は掲載内容が変わる可能性があります。新しい月別カレンダーの集計では、対象期間と比較期間の両方をその都度取得します。旧形式の保存履歴とは数え方が異なるため、欠けた日を古い履歴で補いません。監視・集計ともに、公開履歴に書き込むのは当日分の範囲表示だけです。過去分や翌日分を一括で上書きしません。
 
-### ローカル開発の最短手順
-毎回手動でセットアップし直さなくてよいように、ローカル再開用スクリプトを用意しています。
+サマリーの「未取得」は取得・検証できなかった状態、「観測なし」は集計に使える記録がない状態です。未取得日を0人として埋めません。合計0人の日は人数集計には含め、比率の集計や順位から除きます。両期間の全日分を直接取得できた場合だけ前期比を表示します。
+
+## 監視が止まったとき
+
+1. GitHub Actions の起動履歴と、`monitor_state.json` の `last_checked_at`（確認成功）と `last_fetched_at`（本文取得・解析成功）を確認します。通常通知が来ないだけでは、条件未達と監視の停止を区別できません。定期実行の成功表示にも、取得を見送った回が含まれます。
+2. 取得失敗やカレンダーの形式変更で対象日を確認できないときは、自動判定を保留します。定期監視は初回に警告し、同じ障害の再通知は日本時間9時以上21時未満で、前回から3時間以上空けて翌日以降に1日最大1回とします。抑制中も失敗記録を更新します。
+3. 新しい月別カレンダーでは、警告を送信済みの場合、同じ実行内でカレンダーを2回取得・検証します。両方で同じ営業日の当日・翌日がそろったときに復旧を知らせます。復旧通知は予約条件の達成を意味しません。
+4. Slack の応答待ちで時間切れになった場合は、すでに届いている可能性があります。直後に同じ内容を再送しません。再実行前に Slack と保存状態を照合してください。受付後に保存や push が失敗した場合も重複が起こり得ます。
+
+定期実行自体が始まらない場合、この処理から警告を送ることはできません。[独立起動用 Worker](scheduler/README.md) も監視の実行先は GitHub Actions です。
+
+## ローカルでの確認
+
+Python 3.11 以上を使います。標準の月別カレンダーの取得にブラウザのインストールは不要です。開発用スクリプトには旧形式向けのブラウザ導入手順があるので、次の例では省きます。
 
 ```bash
-scripts/bootstrap_local.sh
+SKIP_PLAYWRIGHT_INSTALL=1 scripts/bootstrap_local.sh
 source .venv/bin/activate
 scripts/check_local.sh
 ```
 
-- `scripts/bootstrap_local.sh`: `.venv` 作成、依存インストール、Chromium 導入までをまとめて実行します。
-- `scripts/check_local.sh`: workflow 検証、`mypy`、`pytest --cov` をまとめて実行します。
-- ローカルと CI の品質ゲートでは、workflow 契約に加えて tracked public artifact の schema / raw-key 検査を行い、coverage は tests を含めない source-only 対象で fail-under を設定しています。
-- Playwright ブラウザの再インストールを省きたい場合は `SKIP_PLAYWRIGHT_INSTALL=1 scripts/bootstrap_local.sh` を使えます。
+`scripts/check_local.sh` はワークフローと公開データの検査、型検査、Python のテストとカバレッジ計測、Node.js による予約起動のテストを実行します。
 
-### 通知UIのローカルプレビュー
+| 目的 | コマンド | 外部への作用 |
+| --- | --- | --- |
+| 架空データで通知の見た目を確認 | `python scripts/preview_notifications.py` | 通信なし。`notification_preview.html` を生成 |
+| 対象日を読み取れるか確認 | `ROBOTS_ENFORCE=1 python watch_cheeks.py monitor-probe` | 実ページを2回確認。結果は日付のみで、Slack 送信と状態保存はなし |
+| Slack の表示を診断 | `python watch_cheeks.py monitor-diagnostic --scenario all` | 正式 Webhook に架空の通知を送信。カレンダー取得と状態保存はなし |
+| 通常監視 | `ROBOTS_ENFORCE=1 PING_CHANNEL=0 python watch_cheeks.py monitor` | 実ページを取得し、履歴と状態を更新。通知対象があれば実際に送信 |
 
-```bash
-.venv/bin/python scripts/preview_notifications.py
-```
+HTML プレビューは画面幅や折り返しの確認用です。実際の Slack や端末の通知表示とは差があります。送信を伴う操作には `SLACK_WEBHOOK_URL` を秘密情報として設定し、公開ファイルやログに書き込まないでください。
 
-`notification_preview.html` に、通常通知、週次のデータ不足、取得失敗、観測なしを切り替えられるプレビューを生成します。実装と同じ Block Kit payload を架空データだけで描画し、対象サイトへの取得・Slack 送信は行いません。標準幅と375px幅を切り替えられます。HTMLによる近似表示なので、実Slackのレイアウト・通知バナー・読み上げの確認は別途必要です。
+### Slack に送信せず集計する
 
-公開保存は任意のfree textを拒否します。独自の `low` などのラベルは保存されないため、カスタム設定は既定ラベルに合わせてください。`MASK_LEVEL=2` の履歴を週次・月次へ補完する処理は未対応で、保存してあっても集計では欠測になります。現行のscheduled設定は `MASK_LEVEL=1` です。
-
-## プライバシーと法務
-- `ROBOTS_ENFORCE=1` のときは `/robots.txt` を取得し、対象パスが `Disallow` の場合は WARN ログを出して解析を行いません。summary では raw dataset に source-unavailable marker を書き、後続の public-safe summary に反映します。
-- 公開保存物は `monitor_state.json`、`history_masked.json`、`summary_masked.json` のみで、いずれも公開安全な状態だけを保持します。個人名、free text、raw counts、生データは残しません。
-- 本ツールは非公式・私的用途の支援を目的とし、対象サイトの利用規約や関連法令を代替するものではありません。疑義がある場合は速やかに連絡先（`UA_CONTACT`）へ報告してください。
-
-## トラブルシュート
-- **Slack に投稿されない**：`SLACK_WEBHOOK_URL` が未設定か、Block Kit 投稿で失敗した可能性があります。ログの WARN/ERROR を確認し、summary の疎通は `python summarize.py --ping-only`、monitor 通知分岐の疎通は `python watch_cheeks.py monitor-diagnostic` で確認してください。
-- **push 失敗**：writer workflow は push failure を失敗として扱います。権限不足の場合は writer job に `contents: write` が付いているか確認してください。
-- **scheduled monitor / summary が timeout した**：`cheeks.nagoya` 側の一時障害なら warning skip になります。Slack warning と step summary を確認し、manual dispatch で再取得したい場合は `ALLOW_FETCH_FAILURE=0` のまま再実行してください。
-- **scheduled monitor の warning が何度も出る**：`WARNING_THROTTLE_MINUTES` 内の連続 fetch failure は Slack 投稿を抑制し、`monitor_state.json.warning_throttle.monitor_fetch_failure` に公開安全な回数だけを残します。
-- **Playwright の依存不足**：`python -m playwright install --with-deps chromium` を再実行してください。CI では毎回実行しています。
-- **空データ期間**：`summarize.py` が「No data for this period / 集計対象なし」を Slack へ投稿し、ジョブは成功扱いになります。
-- **robots.txt で拒否された**：monitor は WARN ログを出して通知をスキップします。summary は `source-unavailable` として記録されます。対象 URL を見直すか、運用責任者に確認してください。
-
-## テスト
-`pytest` でユニットテストを実行できます。通知ロジックやサマリー集計のマスキングをカバーしています。
+次の例は実ページを取得し、公開用の当日履歴と週次集計を更新します。詳細な集計入力は一時ディレクトリに置き、終了時に削除します。
 
 ```bash
-pytest -q
+(
+  set -eu
+  scratch=$(mktemp -d)
+  trap 'rm -f "$scratch/weekly.json" && rmdir "$scratch"' EXIT
+  ROBOTS_ENFORCE=1 python watch_cheeks.py summary --days 7 --raw-output "$scratch/weekly.json" --no-notify
+  python summarize.py --period weekly --raw-data "$scratch/weekly.json" --no-notify
+)
 ```
+
+`watch_cheeks.py summary` は `--raw-output` 単独でも Slack 送信を抑止します。後段の `summarize.py` には個別に `--no-notify` を指定してください。`--notify-only` は集計ファイルを書き換えずに本投稿する指定です。月次は `--days 30` と `--period monthly` を組み合わせます。
+
+## GitHub Actions と保存データ
+
+- `monitor.yml` の起動予定は10分ごとです。実際の間隔は遅延・欠落で長くなる場合があります。`summary_weekly.yml` は毎週月曜、`summary_monthly.yml` は毎月1日に起動を予約します。
+- 週次・月次は公開用の集計を保存してから本投稿します。手動実行でも事前の Slack 疎通投稿はありません。詳細な集計入力は実行中だけ使い、コミットや artifact のアップロードは行いません。
+- 通常の手動監視だけが、`sanitized-table`、`masked-history`、`monitor-state` を3日間の診断用 artifact として保存します。`sanitized-table` は確認した形式を示す定型 HTML で、元ページの本文・数字・投稿記号を転記しません。
+- `external_trigger=true` は通常の監視を実行し、手動診断用の artifact を作りません。`external_tick` にはタイムゾーン付きイベント時刻を渡します。保存済みの時刻以前のイベントは処理を省略します。
+- `send_monitor_diagnostic=true` は監視と保存を行わず、実際の Slack に診断を送ります。`diagnostic_scenario` の `monitor` は通常通知、`all` は5状態の例、`failure-job` は意図的にジョブを失敗させて障害通知を検証します。
+
+### 主な設定
+
+| 設定 | 用途 |
+| --- | --- |
+| `TARGET_URL` / `UA_CONTACT` | 取得元と User-Agent の連絡先 |
+| `ROBOTS_ENFORCE` | `1` で取得前に robots.txt を確認。許可を確認できない場合の扱いは設計文書を参照 |
+| `NOTIFY_MODE` / `NOTIFY_FROM_TODAY` | 定期監視では `newly` と `1` を使用。公開状態から人数変化を復元する `changed` は継続動作の保証対象外 |
+| `PING_CHANNEL` | 公開ワークフローは `0`。ローカル実行でも全体メンションを避けるには `0` を明示 |
+| `ROLLOVER_HOURS_JSON` | 曜日ごとの営業日切替時刻（日本時間） |
+| `COOLDOWN_MINUTES` / `BONUS_SINGLE_DELTA` / `BONUS_RATIO_THRESHOLD` | 再成立までの待ち時間と追加通知の条件 |
+| `WARNING_THROTTLE_MINUTES` | 同じ障害の再通知までに空ける最短時間 |
+| `ALLOW_FETCH_FAILURE` | 定期・独立起動では `1` で取得失敗を記録。通常の手動実行では `0` で取得エラーを報告 |
+| `MASK_LEVEL` / `MASK_CONFIG_PATH` | 公開する範囲の区分と設定ファイル。保存できるラベルは既知のものに限定 |
+| `HEAD_SKIP_MAX_AGE_MINUTES` | 旧形式の更新確認専用。月別カレンダーでは本文取得を省略しない |
+
+このツールは非公式の確認支援用です。取得元の利用条件を確認し、個人名、個別投稿、詳細な集計入力、Webhook の URL を公開しないでください。
