@@ -1156,16 +1156,16 @@
       "stage": "none"
     },
     "2026-12-31": {
-      "last_notified_at": null,
-      "met": false,
-      "stage": "none"
+      "last_notified_at": 1798619889,
+      "met": true,
+      "stage": "bonus"
     }
   },
   "etag": null,
-  "generated_at": "2026-12-30T10:34:43.549315+09:00",
-  "last_checked_at": "2026-12-30T10:34:43.519420+09:00",
+  "generated_at": "2026-12-30T17:38:09.937495+09:00",
+  "last_checked_at": "2026-12-30T17:38:09.835804+09:00",
   "last_external_tick": "2026-12-28T00:20:55+09:00",
-  "last_fetched_at": "2026-12-30T10:34:43.519420+09:00",
+  "last_fetched_at": "2026-12-30T17:38:09.835804+09:00",
   "last_modified": null,
   "warning_throttle": {
     "monitor_fetch_failure": {
