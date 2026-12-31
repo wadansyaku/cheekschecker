@@ -1164,13 +1164,18 @@
       "last_notified_at": null,
       "met": false,
       "stage": "none"
+    },
+    "2027-01-02": {
+      "last_notified_at": null,
+      "met": false,
+      "stage": "none"
     }
   },
   "etag": null,
-  "generated_at": "2027-01-01T03:07:50.996461+09:00",
-  "last_checked_at": "2027-01-01T03:07:50.965107+09:00",
+  "generated_at": "2027-01-01T08:35:32.025408+09:00",
+  "last_checked_at": "2027-01-01T08:35:32.018651+09:00",
   "last_external_tick": "2026-12-28T00:20:55+09:00",
-  "last_fetched_at": "2027-01-01T03:07:50.965107+09:00",
+  "last_fetched_at": "2027-01-01T08:35:32.018651+09:00",
   "last_modified": null,
   "warning_throttle": {
     "monitor_fetch_failure": {
