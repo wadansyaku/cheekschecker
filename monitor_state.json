@@ -1177,10 +1177,10 @@
     }
   },
   "etag": null,
-  "generated_at": "2027-01-02T17:29:54.289967+09:00",
-  "last_checked_at": "2027-01-02T17:29:54.283015+09:00",
+  "generated_at": "2027-01-03T00:45:04.151231+09:00",
+  "last_checked_at": "2027-01-03T00:45:04.142710+09:00",
   "last_external_tick": "2026-12-28T00:20:55+09:00",
-  "last_fetched_at": "2027-01-02T17:29:54.283015+09:00",
+  "last_fetched_at": "2027-01-03T00:45:04.142710+09:00",
   "last_modified": null,
   "warning_throttle": {
     "monitor_fetch_failure": {
